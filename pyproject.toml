@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cs2-tradeup"
+version = "0.1.0"
+description = "CS2 Trade-Up Forge — 离线精确复算、合成库存决策与本地 Web/TUI 工作台"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "rich>=13.0.0",
+]
+
+[project.optional-dependencies]
+tui = ["textual>=0.50.0"]
+browser = ["playwright>=1.40.0"]
+dev = ["pytest>=8.0.0"]
+
+[project.scripts]
+cs2-forge = "cs2_tradeup.tui.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

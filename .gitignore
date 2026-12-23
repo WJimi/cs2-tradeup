@@ -1,0 +1,15 @@
+.env
+.venv/
+.browser-profile/
+.buff_profile/
+.verification-evidence/
+forge.db
+forge.db-shm
+forge.db-wal
+filters.json
+__pycache__/
+*.pyc
+*.egg-info/
+.pytest_cache/
+*Zone.Identifier
+沙漠之鹰 _ 机械工业 (崭新出厂)_csgo饰品交易-C5GAME饰品交易平台_files/

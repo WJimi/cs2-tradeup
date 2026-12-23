@@ -1,0 +1,548 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CS2 Trade-Up Forge · 量化汰换工作台</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&family=Geist+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- ==================== 左侧可折叠分组侧栏（复刻 CS2OP 清晰架构） ==================== -->
+    <aside class="sidebar" id="sidebar">
+      <div class="sb-brand">
+        <div class="sb-logo">TF</div>
+        <div class="sb-brand-txt">
+          <div class="sb-title">Trade-Up Forge</div>
+          <div class="sb-sub">量化汰换工作台</div>
+        </div>
+      </div>
+
+      <nav class="sb-nav">
+        <div class="sb-group">
+          <div class="sb-group-title">常用</div>
+          <button class="nav-item active" data-view="view-home">
+            <span class="ni-ico">⌂</span><span class="ni-txt">概览首页</span>
+          </button>
+          <button class="nav-item" data-view="view-steam">
+            <span class="ni-ico">◎</span><span class="ni-txt">库存查询</span>
+            <span class="ni-badge">SteamID</span>
+          </button>
+          <button class="nav-item" data-view="view-inventory">
+            <span class="ni-ico">▦</span><span class="ni-txt">库存监控</span>
+            <span class="ni-badge mono" id="sb-cnt-inv"></span>
+          </button>
+        </div>
+
+        <div class="sb-group">
+          <div class="sb-group-title">汰换决策</div>
+          <button class="nav-item" data-view="view-workbench">
+            <span class="ni-ico">⇄</span><span class="ni-txt">配方工作台</span>
+            <span class="ni-badge hot">核心</span>
+          </button>
+          <button class="nav-item" data-view="view-scanner">
+            <span class="ni-ico">⚡</span><span class="ni-txt">机会榜与诊断</span>
+            <span class="ni-badge mono" id="sb-cnt-cand"></span>
+          </button>
+        </div>
+
+        <div class="sb-group">
+          <div class="sb-group-title">执行闭环</div>
+          <button class="nav-item" data-view="view-orders">
+            <span class="ni-ico">✓</span><span class="ni-txt">采购清单与关注</span>
+            <span class="ni-badge mono" id="sb-cnt-ord"></span>
+          </button>
+        </div>
+      </nav>
+
+      <div class="sb-footer">
+        <div class="sb-status-row">
+          <span class="dot-ok"></span>
+          <span class="mono sb-foot-txt" id="sb-quote-cov">BUFF / UU 实盘同步</span>
+        </div>
+        <div class="sb-foot-actions">
+          <button class="ghost-btn" id="btn-sync-bulk" title="同步 5 页 CSQAQ 分钟级行情">↻ 同步行情</button>
+          <button class="ghost-btn" id="btn-toggle-theme" title="切换明亮 / 暗黑主题">◐ 暗黑</button>
+        </div>
+      </div>
+    </aside>
+
+    <!-- ==================== 主内容区 ==================== -->
+    <div class="main-col">
+      <header class="topbar">
+        <div class="tb-left">
+          <button class="icon-btn" id="btn-toggle-sidebar" title="折叠/展开侧栏">☰</button>
+          <h1 class="page-h1" id="page-title">概览首页</h1>
+        </div>
+        <div class="tb-right">
+          <span class="tb-pill mono" id="tb-sent-pill">枪械指数加载中…</span>
+          <span class="tb-pill mono" id="live-clock">--</span>
+          <button class="ghost-btn" id="btn-refresh-sentiment">刷新大盘</button>
+          <button class="ghost-btn" id="btn-open-help">说明</button>
+        </div>
+      </header>
+
+      <main class="main-scroll">
+        <!-- ==================== 1. 概览首页（CS2OP 同款 4 张大数字 KPI 卡 + 快捷入口） ==================== -->
+        <section class="view active" id="view-home">
+          <div class="kpi-grid-4">
+            <div class="kpi-card">
+              <div class="kpi-label">枪械大盘指数</div>
+              <div class="kpi-val mono" id="hk-sent-val">—</div>
+              <div class="kpi-sub" id="hk-sent-sub">点击右上角刷新</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">实盘报价覆盖</div>
+              <div class="kpi-val mono" id="hk-cov-val">—</div>
+              <div class="kpi-sub mono" id="hk-cov-sub">BUFF · UU 全站 / C5 · ECO 按需</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">我的 BUFF 库存估值</div>
+              <div class="kpi-val mono" id="hk-inv-val">—</div>
+              <div class="kpi-sub mono" id="hk-inv-sub">读取中…</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">采购单与保护期</div>
+              <div class="kpi-val mono" id="hk-ord-val">—</div>
+              <div class="kpi-sub mono" id="hk-ord-sub">读取中…</div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <div class="card-title">快速工作流</div>
+                <div class="card-desc">从查库存、找机会，到三栏配料模拟、BUFF 锁单关注与冷却结盈，一条线走完</div>
+              </div>
+            </div>
+            <div class="quick-grid">
+              <button class="quick-tile" data-goto="view-workbench">
+                <div class="qt-t">⇄ 进入配方工作台</div>
+                <div class="qt-d">左 10/5 格投入槽 · 右按报价降序排列产出与盈亏 · 支持 L1→L2→L3 串联</div>
+              </button>
+              <button class="quick-tile" data-goto="view-scanner">
+                <div class="qt-t">⚡ 扫描全库正 EV 机会榜</div>
+                <div class="qt-d">一次扫 91 收藏品（≤1/2/3池）并自动标出 [低求购] 流动性陷阱</div>
+              </button>
+              <button class="quick-tile" data-goto="view-steam">
+                <div class="qt-t">◎ SteamID 查库存估值</div>
+                <div class="qt-d">输入 SteamID64 / 主页链接 / 交易链接，按 BUFF/悠悠底价估值并送入工作台</div>
+              </button>
+              <button class="quick-tile" data-goto="view-orders">
+                <div class="qt-t">✓ 采购清单与 BUFF 关注</div>
+                <div class="qt-d">抓真实 16 位精确磨损挂单、锁单、一键在 BUFF 关注并记录产出结盈</div>
+              </button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <div class="card-title">7 天黄盾/CD 解禁抛压日历</div>
+                <div class="card-desc" id="home-unlock-sub">实时聚合个人库存与合成产出冷却解锁时间</div>
+              </div>
+              <button class="ghost-btn" data-goto="view-inventory">查看库存监控 →</button>
+            </div>
+            <div class="unlock-days-row" id="home-unlock-row"></div>
+          </div>
+        </section>
+
+        <!-- ==================== 2. 三栏配方工作台（左10/5投入槽 → 中实时概率流线 → 右产出 + L1→L2→L3 面包屑） ==================== -->
+        <section class="view" id="view-workbench">
+          <!-- 预算 + 行情驱动自动决策路径（后台自动判断卖出 / 炉渣续合复用 / 跳层直购） -->
+          <div class="card lad-card" id="wb-auto-card">
+            <div class="lad-bar">
+              <div class="row-gap" style="flex:1;min-width:260px;">
+                <span class="card-title" style="white-space:nowrap;">预算配链</span>
+                <label class="muted" style="font-size:11.5px;white-space:nowrap;">预算 ¥</label>
+                <input id="lad-budget-input" type="number" min="1" step="10" value="200" class="input-ctl mono" style="width:92px;" title="输入你愿意准备的最高现金（含跨层峰值备金）" />
+                <div class="row-gap" style="gap:4px;">
+                  <button class="ghost-btn sm btn-budget-chip" data-b="50">50</button>
+                  <button class="ghost-btn sm btn-budget-chip" data-b="200">200</button>
+                  <button class="ghost-btn sm btn-budget-chip" data-b="500">500</button>
+                  <button class="ghost-btn sm btn-budget-chip" data-b="2000">2000</button>
+                </div>
+                <select id="lad-risk-mode" class="input-ctl">
+                  <option value="balanced" selected>均衡推荐</option>
+                  <option value="safe">高保本稳健</option>
+                  <option value="high_ev">高期望收益</option>
+                </select>
+                <label class="row-gap muted" style="font-size:11.5px;white-space:nowrap;gap:4px;cursor:pointer;" title="仅用 BUFF 在售价/求购价计算，与当前唯一支持半自动单件关注的执行端保持一致">
+                  <input type="checkbox" id="lad-buff-only" />
+                  <span>仅 BUFF 可执行</span>
+                </label>
+                <button class="primary-btn" id="btn-lad-budget-go">推荐决策路径</button>
+              </div>
+              <span class="muted mono" id="lad-lock-pill" style="display:none;font-size:11px;"></span>
+            </div>
+            <div class="lad-result" id="lad-result-box" style="display:none;"></div>
+          </div>
+
+          <!-- 折叠次级工具：按目标查 / 手动搜材料（保持默认注意力在预算决策与产物去向上） -->
+          <details class="card wb-more-tools">
+            <summary class="analysis-summary">
+              <span><strong>手动微调与查款</strong> <span class="muted">（可选：指定目标饰品 / 手工搜材料 / 载入示例 / 从库存选料）</span></span>
+            </summary>
+            <div class="wb-toolbar" style="border:none;border-top:1px solid var(--line);border-radius:0;">
+              <div class="wb-tb-left">
+                <select id="wb-quick-rarity" class="input-ctl">
+                  <option value="消费级">消费级 (10合1)</option>
+                  <option value="工业级">工业级 (10合1)</option>
+                  <option value="军规级">军规级 (10合1)</option>
+                  <option value="受限">受限 (10合1)</option>
+                  <option value="保密" selected>保密 (10合1)</option>
+                  <option value="隐秘">隐秘 (5合1)</option>
+                </select>
+                <select id="wb-quick-coll" class="input-ctl" style="max-width:200px;">
+                  <option value="">全部收藏品</option>
+                </select>
+                <input id="wb-mat-search" class="input-ctl" placeholder="搜材料名…" style="width:140px;" />
+                <button class="ghost-btn" id="btn-wb-search-mat">搜索添加</button>
+                <span class="muted" style="font-size:11px;">|</span>
+                <input id="lad-target-input" list="lad-target-list" class="input-ctl" placeholder="指定目标饰品" style="width:155px;" />
+                <datalist id="lad-target-list"></datalist>
+                <select id="lad-target-ext" class="input-ctl">
+                  <option value="">自动外观</option>
+                  <option value="崭新出厂" class="ext-txt-崭新出厂">崭新出厂</option>
+                  <option value="略有磨损" class="ext-txt-略有磨损">略有磨损</option>
+                  <option value="久经沙场" class="ext-txt-久经沙场">久经沙场</option>
+                  <option value="破损不堪" class="ext-txt-破损不堪">破损不堪</option>
+                  <option value="战痕累累" class="ext-txt-战痕累累">战痕累累</option>
+                </select>
+                <button class="ghost-btn" id="btn-lad-generate">按目标查</button>
+              </div>
+              <div class="wb-tb-right">
+                <button class="ghost-btn" id="btn-wb-demo-vertigo" title="一键载入 2021 殒命大厦 10 件 FN57 → M4A1 紧迫危机">载入示例: 殒命大厦</button>
+                <button class="ghost-btn" id="btn-wb-from-inv">从我的库存选料</button>
+              </div>
+            </div>
+          </details>
+
+          <!-- 自动决策路径面包屑条（紧贴手动微调下方，串联左右投入/产出工作区） -->
+          <div class="chain-bar">
+            <div class="chain-left">
+              <span class="chain-label">自动决策路径:</span>
+              <div class="chain-crumbs" id="wb-chain-crumbs"></div>
+            </div>
+            <div class="chain-right">
+              <span class="chain-stat mono" id="wb-chain-stats"></span>
+              <button class="ghost-btn" id="btn-wb-clear">清空当前层</button>
+              <button class="primary-btn" id="btn-wb-adopt" disabled>采纳此配方 →</button>
+            </div>
+          </div>
+
+          <!-- 核心 KPI 汇总行 -->
+          <div class="wb-kpi-strip">
+            <div class="wk-cell"><span class="wk-k">投入件数</span><span class="wk-v mono" id="wk-count">0 / 10</span></div>
+            <div class="wk-cell"><span class="wk-k">总成本</span><span class="wk-v mono" id="wk-cost">—</span></div>
+            <div class="wk-cell"><span class="wk-k">期望净回款</span><span class="wk-v mono" id="wk-payout">—</span></div>
+            <div class="wk-cell"><span class="wk-k">期望净利</span><span class="wk-v mono" id="wk-profit">—</span></div>
+            <div class="wk-cell"><span class="wk-k">ROI / 倍率</span><span class="wk-v mono" id="wk-roi">—</span></div>
+            <div class="wk-cell"><span class="wk-k">保本率 / 头号</span><span class="wk-v mono" id="wk-be">—</span></div>
+          </div>
+
+          <!-- 左 → 右 清晰双栏工作台（已移除概率流线中栏，跨收藏品用虚线分隔） -->
+          <div class="workbench-2col">
+            <!-- 左栏：10 / 5 格投入槽（多选清空，无逐行 × 噪音） -->
+            <div class="wb-col">
+              <div class="wb-col-head">
+                <div class="row-gap">
+                  <input type="checkbox" id="wb-slot-check-all" title="全选投入槽位" />
+                  <span>投入材料槽 <span class="mono muted" id="wb-slot-count">(0/10)</span></span>
+                </div>
+                <div class="row-gap">
+                  <button class="ghost-btn sm" id="btn-wb-del-selected" title="清空勾选的槽位">删除选中</button>
+                  <button class="ghost-btn sm" id="btn-wb-fill-cheapest" title="自动用当前同品质收藏品最便宜材料补满空槽">补满空槽</button>
+                </div>
+              </div>
+              <div class="wb-slots-list" id="wb-slots-list"></div>
+            </div>
+
+            <!-- 右栏：产出与盈亏分布 + ↳ 作为下一层投入（仅概率数字标绿，不染绿整卡） -->
+            <div class="wb-col wb-col-right">
+              <div class="wb-col-head">
+                <span>可能产物与盈亏分布</span>
+                <span class="muted mono" id="wb-out-count">0 种</span>
+              </div>
+              <div class="wb-outcomes-list" id="wb-outcomes-list"></div>
+            </div>
+          </div>
+
+          <!-- 合并自原「深度决策分析」：默认折叠，按需展开查看当前工作台配方的跨平台对比/临界磨损/压测 -->
+          <details class="card analysis-drawer" id="wb-analysis-details">
+            <summary class="analysis-summary">
+              <span><strong>决策分析</strong> <span class="muted">（四平台混合采购对比 · 临界磨损反推 · 5 情景压力测试）</span></span>
+              <span class="mono muted" id="wb-an-badge">展开加载</span>
+            </summary>
+            <div class="analysis-body" id="wb-an-body">
+              <div class="empty-cell">请先填满一组 10/5 件配方，展开后自动计算。</div>
+            </div>
+          </details>
+        </section>
+
+        <!-- ==================== 3. 机会榜与全库存诊断（CS2OP 简洁 Screener 风格） ==================== -->
+        <section class="view" id="view-scanner">
+          <div class="card">
+            <div class="card-head">
+              <div class="row-gap">
+                <span class="card-title">机会扫描器</span>
+                <input id="bs-target-input" class="input-ctl" placeholder="关键词过滤（留空扫全库）" style="min-width:190px;" />
+                <select id="bs-target-ext" class="input-ctl">
+                  <option value="">自动外观</option>
+                  <option value="崭新出厂" class="ext-txt-崭新出厂">崭新出厂</option>
+                  <option value="略有磨损" class="ext-txt-略有磨损">略有磨损</option>
+                  <option value="久经沙场" class="ext-txt-久经沙场">久经沙场</option>
+                  <option value="破损不堪" class="ext-txt-破损不堪">破损不堪</option>
+                  <option value="战痕累累" class="ext-txt-战痕累累">战痕累累</option>
+                </select>
+                <select id="bs-max-colls" class="input-ctl">
+                  <option value="1">仅纯系 (1池)</option>
+                  <option value="2" selected>跨池 ≤2 池</option>
+                  <option value="3">跨池 ≤3 池</option>
+                </select>
+                <label class="muted" style="font-size:11.5px;white-space:nowrap;">预算上限 ¥</label>
+                <input id="bs-budget-max" type="number" min="1" step="50" placeholder="不限" class="input-ctl mono" style="width:92px;" title="只显示总成本 ≤ 该预算的配方（输入即刻筛选）" />
+                <button class="primary-btn" id="btn-run-backward">⚡ 扫描全库机会</button>
+                <button class="ghost-btn" id="btn-run-forward">诊断全部库存</button>
+              </div>
+              <span class="mono muted" id="cand-mode-note">点击任意配方行可直接载入「配方工作台」</span>
+            </div>
+
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>配方版本</th>
+                    <th>来源 / 策略（含流动性预警）</th>
+                    <th>品质跃迁</th>
+                    <th>配比</th>
+                    <th class="r">总成本</th>
+                    <th class="r">倍率</th>
+                    <th class="r">保本率</th>
+                    <th class="r">ROI</th>
+                    <th class="r">操作</th>
+                  </tr>
+                </thead>
+                <tbody id="cand-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card" id="inv-diag-panel" style="display:none;">
+            <div class="card-head">
+              <div><div class="card-title">全库存批量诊断结果</div><div class="card-desc mono" id="inv-diag-sub"></div></div>
+              <button class="ghost-btn sm" id="btn-close-inv-diag">收起</button>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>库存单件</th>
+                    <th>品质</th>
+                    <th class="r">精确磨损</th>
+                    <th class="r">直卖净收</th>
+                    <th class="r">入炉替代值</th>
+                    <th class="r">差值</th>
+                    <th>建议</th>
+                    <th>最优路径</th>
+                  </tr>
+                </thead>
+                <tbody id="inv-diag-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================== 4. SteamID 查库存（双模式：公开 SteamID64 + 我的 BUFF 库存） ==================== -->
+        <section class="view" id="view-steam">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <div class="card-title">SteamID 库存查询与估值</div>
+                <div class="card-desc">支持输入 17 位 SteamID64、个人主页链接、自定义链接或带 partner= 的交易链接；使用 Steam 官方公开接口 + 本地 BUFF/悠悠底价估值</div>
+              </div>
+              <div class="row-gap">
+                <select id="steam-basis-sel" class="input-ctl">
+                  <option value="BUFF">按 BUFF 底价估值</option>
+                  <option value="UU">按悠悠底价估值</option>
+                </select>
+                <button class="ghost-btn" id="btn-steam-go-buff">切到我的 BUFF 库存（含保护期）</button>
+              </div>
+            </div>
+            <div class="steam-search-row">
+              <input id="steam-id-input" class="input-ctl mono" placeholder="输入 SteamID64 / profiles/ / /id/ / 交易链接（如 76561198023414915）" style="flex:1;" />
+              <button class="primary-btn" id="btn-steam-lookup">查询 →</button>
+            </div>
+            <div id="steam-recent-bar" class="steam-recent-bar" style="display:none;"></div>
+            <!-- 蒸馏自 CS2OP /inventory：3 张 KPI 摘要卡 + 堆叠饰品卡片网格 -->
+            <div id="steam-kpi-grid" class="steam-kpi-3" style="display:none;"></div>
+            <div id="steam-grid-wrap" class="steam-card-grid">
+              <div class="empty-cell" style="grid-column:1/-1;">输入 SteamID64 或主页链接开始查询（Steam 限流时自动提示；本人含保护期库存请点右上角「我的 BUFF 库存」）</div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================== 5. 库存监控（个人库存 + 7 天解禁日历 + 大商快照表） ==================== -->
+        <section class="view" id="view-inventory">
+          <div class="card">
+            <div class="card-head">
+              <div class="card-title">7 天黄盾/CD 解禁抛压日历</div>
+              <span class="mono muted" id="unlock-cal-sub">—</span>
+            </div>
+            <div class="unlock-days-row" id="unlock-days-row"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <div class="row-gap">
+                <span class="card-title">库存单件监控</span>
+                <button class="ghost-btn sm active" id="inv-mode-personal">个人库存表</button>
+                <button class="ghost-btn sm" id="inv-mode-whale">大商快照表</button>
+                <select id="inv-account-filter" class="input-ctl"><option value="">全部账号</option></select>
+              </div>
+              <div class="row-gap">
+                <button class="ghost-btn" id="btn-buff-login">打开 BUFF 登录</button>
+                <button class="primary-btn" id="btn-buff-sync">同步 BUFF 个人库存</button>
+                <button class="ghost-btn" id="btn-import-json">导入 JSON</button>
+                <button class="ghost-btn" id="btn-add-inv">+ 录入单件</button>
+              </div>
+            </div>
+            <div id="inv-personal-wrap" class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>账号</th>
+                    <th>饰品</th>
+                    <th class="r">精确磨损 (BUFF全精度)</th>
+                    <th class="r">到货价(¥ 可改)</th>
+                    <th>观察时间</th>
+                    <th>采购单</th>
+                    <th>状态</th>
+                    <th>冷却解锁</th>
+                  </tr>
+                </thead>
+                <tbody id="inv-tbody"></tbody>
+              </table>
+            </div>
+            <div id="inv-whale-wrap" class="table-wrap" style="display:none;">
+              <table>
+                <thead>
+                  <tr><th>大商账号</th><th>饰品</th><th class="r">精确磨损</th><th class="r">参考单价</th><th>异动类型</th><th>同步时间</th></tr>
+                </thead>
+                <tbody id="whale-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================== 6. 采购清单与 5 阶段闭环执行控制台 ==================== -->
+        <section class="view" id="view-orders">
+          <div class="card">
+            <div class="card-head">
+              <div><div class="card-title">采购清单表</div><div class="card-desc">采纳后版本冻结 · 抓真实 16 位磨损挂单 · 一键关注 BUFF · 记录产出冷却与结盈</div></div>
+              <button class="danger-btn" id="btn-batch-del-orders">批量删除选中</button>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th style="width:36px;"><input type="checkbox" id="ord-check-all" /></th>
+                    <th>配方版本</th>
+                    <th>品质</th>
+                    <th>配比</th>
+                    <th class="r">冻结成本</th>
+                    <th class="r">倍率</th>
+                    <th class="r">保本率</th>
+                    <th class="r">ROI</th>
+                    <th>进度 / 状态</th>
+                    <th class="r">操作</th>
+                  </tr>
+                </thead>
+                <tbody id="ord-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card" id="ord-exec-panel" style="display:none;">
+            <div class="card-head">
+              <div class="row-gap">
+                <span class="card-title">5 阶段闭环执行控制台</span>
+                <span class="ni-badge mono" id="exec-stage-badge">FROZEN</span>
+              </div>
+              <div class="row-gap">
+                <button class="primary-btn" id="btn-exec-follow-all">★ 一键在 BUFF 关注锁定单件</button>
+                <button class="ghost-btn" id="btn-exec-open-buff">打开 BUFF 关注/库存页</button>
+                <button class="ghost-btn" id="btn-exec-cooldown-review">冷却结束：读库存判合/卖</button>
+                <button class="ghost-btn" id="btn-exec-mark-sold">登记售出结盈</button>
+              </div>
+            </div>
+            <div class="exec-pipeline-bar" id="exec-pipeline-bar"></div>
+            <div class="table-wrap" style="border-top:1px solid var(--line);">
+              <table>
+                <thead>
+                  <tr><th>槽位</th><th>锁定饰品</th><th class="r">全精度磨损</th><th>BUFF 挂单号</th><th class="r">挂单价</th><th>关注状态</th><th class="r">操作</th></tr>
+                </thead>
+                <tbody id="exec-locked-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="stack-col" id="ord-detail-grid" style="display:none;">
+            <div class="card">
+              <div class="card-head">
+                <span class="card-title">已购单件精确磨损槽位 <span class="mono muted" id="ord-mat-ts"></span></span>
+                <div class="row-gap">
+                  <button class="ghost-btn sm" id="btn-scan-buff-for-order">扫 BUFF 实时挂单锁单</button>
+                  <button class="primary-btn sm" id="btn-auto-bind-slots">从库存配齐</button>
+                </div>
+              </div>
+              <div class="table-wrap">
+                <table>
+                  <thead><tr><th>槽</th><th>需求饰品</th><th class="r">参考上限</th><th class="r">精确磨损</th><th>绑定</th></tr></thead>
+                  <tbody id="ord-mat-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+            <div class="card">
+              <div class="card-head"><span class="card-title">冻结产物与动态推荐出售平台</span></div>
+              <div class="table-wrap">
+                <table>
+                  <thead><tr><th>可能产物</th><th class="r">精确磨损</th><th class="r">概率</th><th class="r">净收</th><th>推荐出售平台</th></tr></thead>
+                  <tbody id="ord-out-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+
+            <!-- 合并自原「深度决策分析」：默认折叠，按需查看本采购单的四平台混合成本/临界磨损/压力测试 -->
+            <details class="card analysis-drawer" id="ord-analysis-details">
+              <summary class="analysis-summary">
+                <span><strong>决策分析</strong> <span class="muted">（四平台混合采购对比 · 临界磨损反推 · 5 情景压力测试）</span></span>
+                <span class="mono muted" id="ord-an-badge">展开加载</span>
+              </summary>
+              <div class="analysis-body" id="ord-an-body">
+                <div class="empty-cell">展开后加载当前选中采购单的深度分析。</div>
+              </div>
+            </details>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- 通用 Modal -->
+  <div class="modal-mask" id="modal-mask">
+    <div class="modal-box">
+      <div class="modal-head">
+        <strong id="modal-title"></strong>
+        <button class="ghost-btn sm" id="modal-close">关闭</button>
+      </div>
+      <div id="modal-body"></div>
+    </div>
+  </div>
+  <div class="toast" id="toast"></div>
+  <script src="/app.js"></script>
+</body>
+</html>
