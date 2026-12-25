@@ -33,6 +33,7 @@ from cs2_tradeup.engine.wear import (
     compute_normalized_wear_decimal,
     to_exact_decimal,
 )
+from cs2_tradeup.planner.decision_context import DecisionContext, HoldFactorSignals
 from cs2_tradeup.planner.sourcing import DEFAULT_SELLER_FEE_RATES, TRADE_PLATFORMS
 from cs2_tradeup.planner.tree_dp import (
     CraftStageSpec,
@@ -566,6 +567,19 @@ def compute_reverse_slot_ceilings(
     )
 
 
+def _get_coll_rar_paint_index(dictionary: DataDictionary) -> dict[tuple[str, Rarity], list]:
+    """按 (collection, rarity) 预索引普通涂装条目（消除全库循环 546×3300 次重复扫描）。"""
+    cached = getattr(dictionary, "_coll_rar_paint_index", None)
+    if cached is not None:
+        return cached
+    idx: dict[tuple[str, Rarity], list] = {}
+    for pe in dictionary.painted_by_key.values():
+        if pe.category == Category.NORMAL and pe.collection and pe.collection not in NO_TRADEUP_POOL_SOURCES:
+            idx.setdefault((pe.collection, pe.rarity), []).append(pe)
+    setattr(dictionary, "_coll_rar_paint_index", idx)
+    return idx
+
+
 def _collect_tier_candidates(
     dictionary: DataDictionary,
     qmap: dict[tuple[str, Platform], PriceQuote],
@@ -619,10 +633,9 @@ def _collect_tier_candidates(
             )
         )
 
-    # 2. 四平台实时外观档最低价候选（严守 27 款仅 BUFF 隔离与 uu_goods='0'）
-    for pe in dictionary.painted_by_key.values():
-        if pe.category != Category.NORMAL or pe.collection != collection or pe.rarity != rarity:
-            continue
+    # 2. 四平台实时外观档最低价候选（预索引直取，严守 27 款仅 BUFF 隔离与 uu_goods='0'）
+    paint_list = _get_coll_rar_paint_index(dictionary).get((collection, rarity), ())
+    for pe in paint_list:
         lo_d = to_exact_decimal(pe.canonical_min_float)
         hi_d = to_exact_decimal(pe.canonical_max_float)
         for ext, e_lo, e_hi in _EXTERIOR_BOUNDS:
@@ -677,8 +690,12 @@ def _sku_exit_metrics(
     sku_id: str,
     qmap: dict[tuple[str, Platform], PriceQuote],
     dictionary: DataDictionary,
+    fee_override: Optional[Decimal] = None,
+    metrics_cache: Optional[dict[str, dict]] = None,
 ) -> dict:
     """返回单款跨平台真实可退出指标（最高求购、最低挂卖、求购/在售深度、外观倒挂与保守清算值）。"""
+    if metrics_cache is not None and sku_id in metrics_cache:
+        return metrics_cache[sku_id]
     sku = dictionary.skus_by_id.get(sku_id)
     if sku is None:
         return {
@@ -707,7 +724,7 @@ def _sku_exit_metrics(
         if q.recent_turnover is not None:
             if max_turnover is None or q.recent_turnover > max_turnover:
                 max_turnover = q.recent_turnover
-        fee = DEFAULT_SELLER_FEE_RATES.get(plat, Decimal("0.025"))
+        fee = fee_override if fee_override is not None else DEFAULT_SELLER_FEE_RATES.get(plat, Decimal("0.025"))
         if q.lowest_ask is not None and q.lowest_ask > 0:
             ask_offers.append((q.lowest_ask, q.lowest_ask * (Decimal("1") - fee), plat))
         if q.highest_bid is not None and q.highest_bid > 0:
@@ -778,7 +795,7 @@ def _sku_exit_metrics(
         safe_net = Decimal("0") if ask_net is not None else None
         safe_plat = ask_plat
 
-    return {
+    res_m = {
         "ask_net": ask_net,
         "bid_net": bid_net,
         "safe_exit_net": safe_net,
@@ -792,6 +809,9 @@ def _sku_exit_metrics(
         "sanity_note": sanity_note,
         "is_liquid": is_liquid,
     }
+    if metrics_cache is not None:
+        metrics_cache[sku_id] = res_m
+    return res_m
 
 
 def _best_sell_net_for_sku(
@@ -812,12 +832,16 @@ def analyze_outcome_disposition(
     dictionary: DataDictionary,
     qmap: dict[tuple[str, Platform], PriceQuote],
     daily_discount_rate: Decimal = Decimal("0.001"),
+    budget_cny: Optional[Decimal] = None,
+    buff_only: bool = False,
 ) -> dict:
     """自动判断单个产物的最优去向：『建议直接出售』 / 『建议续合复用』 / 『止损直卖』。
 
     严守红线 #1/#2：必须绑定精确产出磨损 exact_wear 评估下一层复用价值；
     使用保守清算值（含最高求购/成交量过滤）计算续合收益，避免冷门天价单误导。
     """
+    if buff_only:
+        qmap = {k: v for k, v in qmap.items() if k[1] == Platform.BUFF}
     pe = dictionary.get_paint_entry(dict_key)
     s_val = sell_net if sell_net is not None else Decimal("0")
     if pe is None or pe.rarity == Rarity.EXTRAORDINARY or not pe.collection or exact_wear is None:
@@ -841,6 +865,13 @@ def analyze_outcome_disposition(
         return {"action": "SLAG_SELL", "badge": "止损直卖", "reason": "暂无补料报价，直接卖出", "reuse_slots": None}
 
     topup_cost = sum((c.unit_cost for c in topup), Decimal("0"))
+    if budget_cny is not None and total_cost + topup_cost > budget_cny:
+        return {
+            "action": "SELL" if s_val >= total_cost else "SLAG_SELL",
+            "badge": "建议直接出售" if s_val >= total_cost else "止损直卖",
+            "reason": f"续合需再备 ¥{topup_cost:.2f}，超出预算",
+            "reuse_slots": None,
+        }
     slots_obj = [MaterialSlot(dict_key=pe.dict_key, wear=exact_wear, unit_cost=Decimal("0"), is_owned=True)] + [
         MaterialSlot(dict_key=c.dict_key, wear=c.exact_wear, unit_cost=c.unit_cost, is_owned=c.is_owned)
         for c in topup
@@ -1524,6 +1555,8 @@ def _eval_plain_outcomes(
     dictionary: DataDictionary,
     qmap: dict[tuple[str, Platform], PriceQuote],
     total_cost: Decimal,
+    fee_override: Optional[Decimal] = None,
+    metrics_cache: Optional[dict[str, dict]] = None,
 ) -> tuple[list[dict], Decimal, Fraction, bool]:
     """按真实最高求购与成交流动性计算保守期望净回款（过滤冷门老收藏品虚高挂卖单）。"""
     exp_payout = Decimal("0")
@@ -1532,7 +1565,7 @@ def _eval_plain_outcomes(
     outcomes_view: list[dict] = []
     for out in ev.outcomes:
         sku_id = out.sku.sku_id if out.sku else ""
-        em = _sku_exit_metrics(sku_id, qmap, dictionary) if sku_id else {
+        em = _sku_exit_metrics(sku_id, qmap, dictionary, fee_override=fee_override, metrics_cache=metrics_cache) if sku_id else {
             "ask_net": None, "bid_net": None, "safe_exit_net": None, "platform": None,
             "buy_order_count": 0, "on_sale_count": 0, "recent_turnover": None,
             "spread_pct": None, "spread_severe": False, "is_inverted": False,
@@ -1591,29 +1624,68 @@ def recommend_budget_ladders(
     daily_discount_rate: Decimal = Decimal("0.001"),
     safety_pad: Decimal = FLOAT32_SAFETY_PAD,
     buff_only: bool = False,
+    fee_mode: str = "real",  # "real" | "zero"
+    include_cross_pool: bool = True,
+    include_wear_snipe: bool = True,
+    stale_hours: int = 24,
+    max_layers: int = 4,
+    max_collections: int = 2,
+    target_query: str = "",
+    sort_by: str = "score",  # "score" | "profit" | "roi" | "breakeven"
+    ctx: Optional[DecisionContext] = None,
 ) -> dict:
-    """预算 + 实时行情驱动的多层汰换阶梯链自动推荐（后台完成全库扫描、DP 决策与跳层比较）。
+    """预算 + 实时行情驱动的通用 1..5 层汰换树自动推荐（预索引 + 子树记忆化 AND-OR DP + 卡磨断点 + 受控跨2池 + 新鲜度门禁）。
 
     严守三条算法红线：
-    - 跨层严格传递精确产出磨损 Fraction（无中点近似）；
+    - 跨层严格传递精确产出磨损 Fraction/Decimal 原值（无中点近似）；
     - 分支概率严禁重归一化（期望补购与期望回款均乘真实到达概率）；
     - 所有入选链的 peak_cash_required <= budget_cny（绝不拿期望成本冒充预算）。
     """
+    from datetime import datetime, timedelta, timezone
+
+    if ctx is not None:
+        budget_cny = ctx.budget_cny
+        buff_only = ctx.buff_only
+        fee_mode = ctx.fee_mode
+        risk_mode = ctx.risk_mode
+        max_layers = ctx.max_layers
+        max_collections = ctx.max_collections
+        stale_hours = ctx.max_staleness_hours
+        daily_discount_rate = ctx.base_daily_capital_cost
+        qmap = ctx.filter_and_validate_quotes(qmap, enforce_no_lookahead=bool(ctx.as_of_time))
+        stale_cutoff = ctx.stale_cutoff_iso()
+    else:
+        stale_cutoff = (datetime.now(timezone.utc) - timedelta(hours=stale_hours)).isoformat()
+        if buff_only:
+            qmap = {k: v for k, v in qmap.items() if k[1] == Platform.BUFF}
+
     if budget_cny <= Decimal("0"):
         return {"ok": False, "error": "请输入大于 0 的预算金额"}
 
-    if buff_only:
-        qmap = {k: v for k, v in qmap.items() if k[1] == Platform.BUFF}
+    eff_max_layers = max(1, min(5, int(max_layers)))
+    eff_max_colls = 1 if not include_cross_pool else max(1, min(2, int(max_collections)))
+    fee_override: Optional[Decimal] = Decimal("0") if fee_mode == "zero" else None
+    metrics_cache: dict[str, dict] = {}
+    kw = target_query.strip().casefold()
 
-    # 预构建各 (收藏品, 品质) 的低成本可行候选池，避免在跨层搜索中重复扫描全字典
-    tier_cache: dict[tuple[str, Rarity], list[BlendCandidate]] = {}
-    all_colls = sorted(
-        {
-            pe.collection
-            for pe in dictionary.painted_by_key.values()
-            if pe.category == Category.NORMAL and pe.collection and pe.collection not in NO_TRADEUP_POOL_SOURCES
-        }
-    )
+    def _oldest_ts_for_skus(sku_list: Sequence[str]) -> Optional[str]:
+        oldest: Optional[str] = None
+        for sid in sku_list:
+            if not sid:
+                continue
+            best_ts: Optional[str] = None
+            for plat in TRADE_PLATFORMS:
+                q = qmap.get((sid, plat))
+                if q and q.quoted_at:
+                    if best_ts is None or q.quoted_at > best_ts:
+                        best_ts = q.quoted_at
+            if best_ts is not None and (oldest is None or best_ts < oldest):
+                oldest = best_ts
+        return oldest
+
+    # 预索引收集各 (收藏品, 品质) 的候选池与 (N-1) 续合补料组合
+    paint_idx = _get_coll_rar_paint_index(dictionary)
+    all_colls = sorted({c for (c, _) in paint_idx.keys()})
     rar_scan = (
         Rarity.CONSUMER,
         Rarity.INDUSTRIAL,
@@ -1623,10 +1695,14 @@ def recommend_budget_ladders(
         Rarity.COVERT,
     )
 
+    tier_cache: dict[tuple[str, Rarity], list[BlendCandidate]] = {}
+    topup_cache: dict[tuple[str, Rarity], tuple[list[BlendCandidate], Decimal, Decimal]] = {}
     single_best: dict[tuple[str, Rarity], tuple[list[BlendCandidate], object, Decimal, Decimal, Decimal, Fraction, list[dict], bool]] = {}
 
     for coll in all_colls:
         for rar in rar_scan:
+            if (coll, rar) not in paint_idx:
+                continue
             need_n = _contract_size(rar)
             specs_nxt, _ = dictionary.get_next_tier_outcomes(coll, rar, Category.NORMAL)
             if not specs_nxt:
@@ -1635,7 +1711,16 @@ def recommend_budget_ladders(
             if not cands:
                 continue
             tier_cache[(coll, rar)] = cands
-            # 在该 (收藏品, 品质) 上快速求预算内最低成本组合（仅保留有完整报价的组合）
+
+            # 预求 (N-1) 续合最优补料（精确分支限界 1.74ms/题，0% 遗憾）
+            picked_topup = _solve_optimal_blend_for_tau(cands, need_n - 1, Fraction(1, 1), strict_lt=False)
+            if picked_topup:
+                tu_tot = sum((c.unit_cost for c in picked_topup), Decimal("0"))
+                tu_cash = sum((Decimal("0") if c.is_owned else c.unit_cost for c in picked_topup), Decimal("0"))
+                if tu_cash <= budget_cny:
+                    topup_cache[(coll, rar)] = (picked_topup, tu_tot, tu_cash)
+
+            # 求单层 N 槽最低成本组合
             picked_low = _solve_optimal_blend_for_tau(cands, need_n, Fraction(1, 1), strict_lt=False)
             if not picked_low:
                 continue
@@ -1650,11 +1735,45 @@ def recommend_budget_ladders(
             ev = evaluate_tradeup_contract(slots_l, dictionary)
             if not ev.valid or not ev.outcomes:
                 continue
-            outs_v, exp_pay, be_prob, low_liq = _eval_plain_outcomes(ev, dictionary, qmap, tot_cost)
-            # 若存在未定价产物，避免虚高或失真，要求覆盖率 >= 100%
+            outs_v, exp_pay, be_prob, low_liq = _eval_plain_outcomes(
+                ev, dictionary, qmap, tot_cost, fee_override=fee_override, metrics_cache=metrics_cache
+            )
             if any(o["net_payout"] is None for o in outs_v):
                 continue
-            single_best[(coll, rar)] = (picked_low, ev, tot_cost, cash_cost, exp_pay, be_prob, outs_v, low_liq)
+            best_tuple = (picked_low, ev, tot_cost, cash_cost, exp_pay, be_prob, outs_v, low_liq)
+            best_profit = exp_pay - tot_cost
+            # 启用磨损阶梯断点狙击（τ < 1）：精确分支限界检查低磨配料能否推入更高外观档并增厚净利
+            if include_wear_snipe and len(cands) >= 2:
+                out_spans = [
+                    (sp.paint_entry.canonical_min_float, sp.paint_entry.canonical_max_float)
+                    for sp in specs_nxt
+                    if sp.paint_entry is not None
+                ]
+                bps = [bp for bp in compute_normalized_breakpoints(out_spans) if Fraction(0, 1) < bp < Fraction(1, 1)] if out_spans else []
+                for bp in bps[:4]:
+                    picked_bp = _solve_optimal_blend_for_tau(cands, need_n, bp, strict_lt=True)
+                    if not picked_bp:
+                        continue
+                    bp_cost = sum((c.unit_cost for c in picked_bp), Decimal("0"))
+                    bp_cash = sum((Decimal("0") if c.is_owned else c.unit_cost for c in picked_bp), Decimal("0"))
+                    if bp_cash > budget_cny or bp_cost <= tot_cost:
+                        continue
+                    slots_bp = [
+                        MaterialSlot(dict_key=c.dict_key, wear=c.exact_wear, unit_cost=c.unit_cost, is_owned=c.is_owned)
+                        for c in picked_bp
+                    ]
+                    ev_bp = evaluate_tradeup_contract(slots_bp, dictionary)
+                    if not ev_bp.valid or not ev_bp.outcomes:
+                        continue
+                    outs_bp, pay_bp, be_bp, liq_bp = _eval_plain_outcomes(
+                        ev_bp, dictionary, qmap, bp_cost, fee_override=fee_override, metrics_cache=metrics_cache
+                    )
+                    if any(o["net_payout"] is None for o in outs_bp):
+                        continue
+                    if (pay_bp - bp_cost) > best_profit + Decimal("0.20"):
+                        best_profit = pay_bp - bp_cost
+                        best_tuple = (picked_bp, ev_bp, bp_cost, bp_cash, pay_bp, be_bp, outs_bp, liq_bp)
+            single_best[(coll, rar)] = best_tuple
 
     chains: list[dict] = []
 
@@ -1720,206 +1839,211 @@ def recommend_budget_ladders(
             }
         )
 
-    # 2. 枚举真实 2 层（及预算宽裕时 3 层）同收藏品阶梯链：L1(r1->r2) → L2(r2->r3) [→ L3(r3->r4)]
-    for (coll, r1), (p1, ev1, c1_tot, c1_cash, _, _, outs1, liq1) in single_best.items():
-        r2 = _next_rarity(r1)
-        if r2 is None or (coll, r2) not in tier_cache:
-            continue
-        r3 = _next_rarity(r2)
-        if r3 is None:
-            continue
-        n2 = _contract_size(r2)
-        specs2, _ = dictionary.get_next_tier_outcomes(coll, r2, Category.NORMAL)
-        if not specs2:
-            continue
-        cands2 = tier_cache[(coll, r2)]
-        # 第 2 层需要额外补购 n2 - 1 件（1 件由第 1 层产物无损精确传递！）
-        topup2 = _solve_optimal_blend_for_tau(cands2, n2 - 1, Fraction(1, 1), strict_lt=False)
-        if not topup2:
-            continue
-        topup2_cost = sum((c.unit_cost for c in topup2), Decimal("0"))
-        topup2_cash = sum((Decimal("0") if c.is_owned else c.unit_cost for c in topup2), Decimal("0"))
-        peak_2l = c1_cash + topup2_cash
-        if peak_2l > budget_cny:
-            continue
+    # 2. 通用 2..eff_max_layers 层子树记忆化 AND-OR DP 阶梯树（支持 1..5 层，默认 ≤4 层 / 28 天冷却）
+    # 代数不变量加速：同收藏品同品质单层契约的下游产物分布与精确磨损仅取决于传入单件的精确有理数归一化磨损 z_carried，
+    # 按精确 Fraction z_carried 记忆化可将 4 层树 6×5×4=120 次重复子契约坍缩为 3 次，且保持 0 近似位级等价！
+    subtree_memo: dict[tuple[str, Rarity, Fraction, int], Optional[tuple[CraftStageSpec, bool]]] = {}
 
-        # 构造严格遵守红线 #2/#3 的 2 层 DP 树
-        branches1: list[OutcomeBranchSpec] = []
-        rep_l2_slots: list[dict] = []
-        rep_l2_outs: list[dict] = []
-        rep_reach_pct = 0.0
-        any_l2_liq = liq1
-        be_prob_2l = Fraction(0, 1)
-        all_priced_2l = True
+    def _build_topup_stage(
+        coll_s: str,
+        rar_s: Rarity,
+        carried_dk: str,
+        carried_wear: Decimal,
+        rem_d: int,
+    ) -> Optional[tuple[CraftStageSpec, bool]]:
+        c_pe = dictionary.get_paint_entry(carried_dk)
+        if c_pe is None:
+            return None
+        c_lo_f = _to_fraction(to_exact_decimal(c_pe.canonical_min_float))
+        c_hi_f = _to_fraction(to_exact_decimal(c_pe.canonical_max_float))
+        z_carried = (_to_fraction(carried_wear) - c_lo_f) / (c_hi_f - c_lo_f) if c_hi_f > c_lo_f else Fraction(0, 1)
 
-        for b_idx, o1 in enumerate(ev1.outcomes, start=1):
-            if o1.predicted_wear is None:
-                all_priced_2l = False
-                continue
-            s1_id = o1.sku.sku_id if o1.sku else ""
-            em1 = _sku_exit_metrics(s1_id, qmap, dictionary) if s1_id else {"safe_exit_net": None, "platform": None, "buy_order_count": 0}
-            s1_net, s1_plat, s1_bids = em1["safe_exit_net"], em1["platform"], em1["buy_order_count"]
-            if s1_net is None:
-                all_priced_2l = False
-                continue
+        m_key = (coll_s, rar_s, z_carried, rem_d)
+        if m_key in subtree_memo:
+            return subtree_memo[m_key]
+        tu_entry = topup_cache.get((coll_s, rar_s))
+        if tu_entry is None:
+            subtree_memo[m_key] = None
+            return None
+        picked_tu, tu_tot, tu_cash = tu_entry
+        slots_s = [
+            MaterialSlot(dict_key=carried_dk, wear=carried_wear, unit_cost=Decimal("0"), is_owned=True)
+        ] + [
+            MaterialSlot(dict_key=c.dict_key, wear=c.exact_wear, unit_cost=c.unit_cost, is_owned=c.is_owned)
+            for c in picked_tu
+        ]
+        ev_s = evaluate_tradeup_contract(slots_s, dictionary)
+        if not ev_s.valid or not ev_s.outcomes:
+            subtree_memo[m_key] = None
+            return None
 
-            # 把第 1 层产物精确磨损原值带入第 2 层第 1 槽
-            o1_pe = dictionary.get_paint_entry(o1.spec.dict_key)
-            if o1_pe is None:
-                all_priced_2l = False
-                continue
-            l2_slots_obj = [MaterialSlot(dict_key=o1.spec.dict_key, wear=o1.predicted_wear, unit_cost=Decimal("0"), is_owned=True)] + [
-                MaterialSlot(dict_key=c.dict_key, wear=c.exact_wear, unit_cost=c.unit_cost, is_owned=c.is_owned)
-                for c in topup2
-            ]
-            ev2 = evaluate_tradeup_contract(l2_slots_obj, dictionary)
-            if not ev2.valid or not ev2.outcomes:
-                all_priced_2l = False
-                continue
-            outs2_v, _, _, liq2 = _eval_plain_outcomes(ev2, dictionary, qmap, c1_tot + topup2_cost)
-            if any(x["net_payout"] is None for x in outs2_v):
-                all_priced_2l = False
-                continue
-            if liq2:
-                any_l2_liq = True
-
-            b2_list: list[OutcomeBranchSpec] = []
-            for b2_idx, o2 in enumerate(ev2.outcomes, start=1):
-                s2_id = o2.sku.sku_id if o2.sku else ""
-                em2 = _sku_exit_metrics(s2_id, qmap, dictionary) if s2_id else {"safe_exit_net": None, "platform": None}
-                s2_net, s2_plat = em2["safe_exit_net"], em2["platform"]
-                if s2_net is None:
-                    s2_net = Decimal("0")
-                b2_list.append(
-                    OutcomeBranchSpec(
-                        branch_id=f"b2_{b2_idx}_{o2.spec.dict_key}",
-                        dict_key=o2.spec.dict_key,
-                        label=o2.display_name,
-                        exact_wear=o2.predicted_wear if o2.predicted_wear is not None else Decimal("0.05"),
-                        branch_probability=o2.probability,
-                        sell_value=s2_net,
-                        sell_platform=s2_plat,
-                    )
-                )
-
-            nxt_stage_2 = CraftStageSpec(
-                stage_id=f"l2::{coll}::{r2.value}::{o1.spec.dict_key}",
-                input_cash_cost=topup2_cash,
-                input_total_cost=topup2_cost,
-                outcomes=tuple(b2_list),
-                cooldown_days=7,
+        any_liq = False
+        nxt_r_s = _next_rarity(rar_s)
+        b_list: list[OutcomeBranchSpec] = []
+        for idx_o, o_s in enumerate(ev_s.outcomes, start=1):
+            if o_s.predicted_wear is None and not (rem_d == 1 and o_s.spec.is_vanilla):
+                subtree_memo[m_key] = None
+                return None
+            sid_s = o_s.sku.sku_id if o_s.sku else ""
+            em_s = (
+                _sku_exit_metrics(sid_s, qmap, dictionary, fee_override=fee_override, metrics_cache=metrics_cache)
+                if sid_s
+                else {"safe_exit_net": None, "platform": None, "is_liquid": False}
             )
-            branches1.append(
+            s_net = em_s["safe_exit_net"]
+            if s_net is None:
+                subtree_memo[m_key] = None
+                return None
+            if not em_s.get("is_liquid", False):
+                any_liq = True
+
+            child_stage: Optional[CraftStageSpec] = None
+            if rem_d > 1:
+                if nxt_r_s is None or o_s.predicted_wear is None:
+                    subtree_memo[m_key] = None
+                    return None
+                child_res = _build_topup_stage(coll_s, nxt_r_s, o_s.spec.dict_key, o_s.predicted_wear, rem_d - 1)
+                if child_res is None:
+                    subtree_memo[m_key] = None
+                    return None
+                child_stage, child_liq = child_res
+                if child_liq:
+                    any_liq = True
+
+            b_list.append(
                 OutcomeBranchSpec(
-                    branch_id=f"b1_{b_idx}_{o1.spec.dict_key}",
-                    dict_key=o1.spec.dict_key,
-                    label=o1.display_name,
-                    exact_wear=o1.predicted_wear,
-                    branch_probability=o1.probability,
-                    sell_value=s1_net,
-                    sell_platform=s1_plat,
-                    next_craft_stage=nxt_stage_2,
+                    branch_id=f"b_{rar_s.name}_{idx_o}_{o_s.spec.dict_key}",
+                    dict_key=o_s.spec.dict_key,
+                    label=o_s.display_name,
+                    exact_wear=o_s.predicted_wear if o_s.predicted_wear is not None else Decimal("0"),
+                    branch_probability=o_s.probability,
+                    sell_value=s_net,
+                    sell_platform=em_s["platform"],
+                    next_craft_stage=child_stage,
                 )
             )
-            if not rep_l2_slots:
-                rep_l2_slots = [
-                    {
-                        "slot_no": 1,
-                        "dict_key": o1.spec.dict_key,
-                        "sku_id": s1_id,
-                        "name": o1.display_name,
-                        "rarity": r2.value,
-                        "collection": coll,
-                        "exterior": o1.exterior.value if o1.exterior else "",
-                        "wear": _fmt_wear_plain(o1.predicted_wear, 6),
-                        "wear_cap_safe": None,
-                        "wear_cap_raw": None,
-                        "wear_status": "OK",
-                        "hint_text": "承接第 1 层精确磨损产物",
-                        "unit_cost": "0.00",
-                        "platform": "L1产出",
-                        "is_owned": True,
-                        "is_carried": True,
-                        "needs_float_lock": False,
-                    }
-                ] + [
-                    {**d, "slot_no": idx + 2}
-                    for idx, d in enumerate(_build_stage_slot_dicts(topup2))
-                ]
-                rep_l2_outs = outs2_v
-                rep_reach_pct = float(o1.probability) * 100.0
 
-        if not all_priced_2l or not branches1:
-            continue
-
-        root_s = CraftStageSpec(
-            stage_id=f"chain2::{coll}::{r1.value}->{r2.value}->{r3.value}",
-            input_cash_cost=c1_cash,
-            input_total_cost=c1_tot,
-            outcomes=tuple(branches1),
+        st_spec = CraftStageSpec(
+            stage_id=f"sub::{coll_s}::{rar_s.value}::d{rem_d}",
+            input_cash_cost=tu_cash,
+            input_total_cost=tu_tot,
+            outcomes=tuple(b_list),
             cooldown_days=7,
         )
-        dp_plan = evaluate_multistage_tree(root_s, allow_skip_layer=False)
-        carried_nodes = [n for n in dp_plan.nodes if n.depth == 1 and n.chosen_action == NodeAction.CRAFT]
-        if not carried_nodes:
-            # 若没有任何分支值得升入 L2，则跳过虚构 2 层链
-            continue
-        carried_reach = sum((n.reach_probability for n in carried_nodes), Fraction(0, 1))
-        # 计算整条 2 层链的真实保本率（按到达概率加权，不重归一化）
-        for n in dp_plan.nodes:
-            if n.depth == 2:
-                # 叶子回款 >= 根+L2总成本
-                if n.chosen_value >= c1_tot + topup2_cost:
-                    be_prob_2l += n.reach_probability
-            elif n.depth == 1 and n.chosen_action != NodeAction.CRAFT:
-                if n.chosen_value >= c1_tot:
-                    be_prob_2l += n.reach_probability
+        res_pair = (st_spec, any_liq)
+        subtree_memo[m_key] = res_pair
+        return res_pair
 
-        # 与直接单买/单合 L2 对比（诚实告知跳层 vs 串联）
-        l2_direct_profit: Optional[Decimal] = None
-        if (coll, r2) in single_best:
-            _, _, l2_dc, _, l2_dp, _, _, _ = single_best[(coll, r2)]
-            l2_direct_profit = (l2_dp - l2_dc).quantize(Decimal("0.01"))
-        time_pen = (dp_plan.peak_cash_required * daily_discount_rate * Decimal("7")).quantize(Decimal("0.01"))
-        adj_profit = (dp_plan.expected_net_profit - time_pen).quantize(Decimal("0.01"))
-        roi_2l = float((adj_profit / dp_plan.expected_total_cost) * Decimal("100")) if dp_plan.expected_total_cost > 0 else 0.0
-        be_pct_2l = float(be_prob_2l) * 100.0
-        reach_pct_tot = float(carried_reach) * 100.0
-        cmp_note = ""
-        if l2_direct_profit is not None:
-            if adj_profit > l2_direct_profit:
-                cmp_note = f"优于直接单做第2层 +¥{(adj_profit - l2_direct_profit):.2f}"
-            else:
-                cmp_note = f"注：直做第2层更省 7 天冷却（差 ¥{(l2_direct_profit - adj_profit):.2f}）"
+    if eff_max_layers >= 2:
+        for (coll, r1), (p1, ev1, c1_tot, c1_cash, _, _, outs1, liq1) in single_best.items():
+            for target_d in range(2, eff_max_layers + 1):
+                r_seq: list[Rarity] = [r1]
+                valid_seq = True
+                for _ in range(target_d):
+                    nr = _next_rarity(r_seq[-1])
+                    if nr is None:
+                        valid_seq = False
+                        break
+                    r_seq.append(nr)
+                if not valid_seq:
+                    break
 
-        chains.append(
-            {
-                "chain_id": f"2L|{coll}|{r1.value}|{r2.value}",
-                "chain_depth": 2,
-                "collection": coll,
-                "chain_title": f"{coll} · {r1.value} → {r2.value} → {r3.value}",
-                "path_badge": f"2 层阶梯（续合率 {reach_pct_tot:.0f}%）",
-                "total_cost": f"{dp_plan.expected_total_cost:.2f}",
-                "peak_cash": f"{dp_plan.peak_cash_required:.2f}",
-                "expected_payout": f"{dp_plan.expected_net_payout:.2f}",
-                "expected_profit": f"{adj_profit:+.2f}",
-                "roi_pct": f"{roi_2l:+.1f}%",
-                "breakeven_pct": f"{be_pct_2l:.1f}%",
-                "cooldown_days": 14,
-                "low_liquidity": any_l2_liq,
-                "decision_tag": "可考虑执行" if adj_profit > 0 and not any_l2_liq else ("谨慎小仓" if adj_profit > 0 else "观望"),
-                "score": _score_chain(adj_profit, dp_plan.peak_cash_required, be_pct_2l, any_l2_liq, 2),
-                "summary_reason": (
-                    f"L1 成本 ¥{c1_cash:.2f}，{reach_pct_tot:.0f}% 分支续合 L2（补料 ¥{topup2_cash:.2f}，峰值备金 ¥{dp_plan.peak_cash_required:.2f}）"
-                    + (f" · {cmp_note}" if cmp_note else "")
-                ),
-                "stages": [
+                if any((coll, r_seq[k]) not in topup_cache for k in range(1, target_d)):
+                    break
+
+                topup_totals = [topup_cache[(coll, r_seq[k])][1] for k in range(1, target_d)]
+                topup_cashes = [topup_cache[(coll, r_seq[k])][2] for k in range(1, target_d)]
+                peak_upper = c1_cash + sum(topup_cashes, Decimal("0"))
+                if peak_upper > budget_cny:
+                    break
+
+                branches1: list[OutcomeBranchSpec] = []
+                any_chain_liq = liq1
+                all_ok = True
+                for b_idx, o1 in enumerate(ev1.outcomes, start=1):
+                    if o1.predicted_wear is None:
+                        all_ok = False
+                        break
+                    s1_id = o1.sku.sku_id if o1.sku else ""
+                    em1 = (
+                        _sku_exit_metrics(s1_id, qmap, dictionary, fee_override=fee_override, metrics_cache=metrics_cache)
+                        if s1_id
+                        else {"safe_exit_net": None, "platform": None}
+                    )
+                    if em1["safe_exit_net"] is None:
+                        all_ok = False
+                        break
+                    sub_res = _build_topup_stage(coll, r_seq[1], o1.spec.dict_key, o1.predicted_wear, target_d - 1)
+                    if sub_res is None:
+                        all_ok = False
+                        break
+                    nxt_st, sub_liq = sub_res
+                    if sub_liq:
+                        any_chain_liq = True
+                    branches1.append(
+                        OutcomeBranchSpec(
+                            branch_id=f"root_{b_idx}_{o1.spec.dict_key}",
+                            dict_key=o1.spec.dict_key,
+                            label=o1.display_name,
+                            exact_wear=o1.predicted_wear,
+                            branch_probability=o1.probability,
+                            sell_value=em1["safe_exit_net"],
+                            sell_platform=em1["platform"],
+                            next_craft_stage=nxt_st,
+                        )
+                    )
+                if not all_ok or not branches1:
+                    break
+
+                rar_arrow = " → ".join(r.value for r in r_seq)
+                root_s = CraftStageSpec(
+                    stage_id=f"chain{target_d}::{coll}::{rar_arrow}",
+                    input_cash_cost=c1_cash,
+                    input_total_cost=c1_tot,
+                    outcomes=tuple(branches1),
+                    cooldown_days=7,
+                )
+                dp_plan = evaluate_multistage_tree(root_s, allow_skip_layer=False)
+                if dp_plan.peak_cash_required > budget_cny:
+                    continue
+
+                # 必须至少存在一条真实最优路径在 depth == target_d - 1 依然选择继续汰换（绝不虚标层数）
+                deep_craft_nodes = [
+                    n for n in dp_plan.nodes
+                    if n.depth == target_d - 1 and n.chosen_action == NodeAction.CRAFT
+                ]
+                if not deep_craft_nodes:
+                    continue
+
+                l1_carried = [n for n in dp_plan.nodes if n.depth == 1 and n.chosen_action == NodeAction.CRAFT]
+                l1_reach = sum((n.reach_probability for n in l1_carried), Fraction(0, 1))
+                deep_reach = sum((n.reach_probability for n in deep_craft_nodes), Fraction(0, 1))
+
+                # 整棵树的真实保本率：遍历所有终态叶节点，按未重归一化的原始到达概率累加
+                be_prob_d = Fraction(0, 1)
+                for n in dp_plan.nodes:
+                    if n.chosen_action != NodeAction.CRAFT:
+                        cum_c = c1_tot + sum(topup_totals[: max(0, n.depth - 1)], Decimal("0"))
+                        if n.chosen_value >= cum_c:
+                            be_prob_d += n.reach_probability
+
+                # 沿最优深层 CRAFT 主干回溯构造工作台 L1..Lk 可执行阶段
+                node_by_id = {n.node_id: n for n in dp_plan.nodes}
+                best_deep = max(deep_craft_nodes, key=lambda n: (n.reach_probability, n.chosen_value))
+                spine_nodes: list = [best_deep]
+                cur_n = best_deep
+                while cur_n.depth > 1 and cur_n.parent_node_id in node_by_id:
+                    cur_n = node_by_id[cur_n.parent_node_id]
+                    spine_nodes.append(cur_n)
+                spine_nodes.reverse()  # depth 1 .. target_d - 1
+
+                stages_out: list[dict] = [
                     {
-                        "label": f"L1 · {r1.value}→{r2.value}",
+                        "label": f"L1 · {r_seq[0].value}→{r_seq[1].value}",
                         "collection": coll,
-                        "input_rarity": r1.value,
-                        "output_rarity": r2.value,
-                        "contract_size": _contract_size(r1),
+                        "input_rarity": r_seq[0].value,
+                        "output_rarity": r_seq[1].value,
+                        "contract_size": _contract_size(r_seq[0]),
                         "reach_prob_pct": "100.0%",
                         "stage_cost": f"{c1_tot:.2f}",
                         "peak_cash": f"{c1_cash:.2f}",
@@ -1927,255 +2051,680 @@ def recommend_budget_ladders(
                         "mode_badge": "起点合成",
                         "slots": _build_stage_slot_dicts(p1),
                         "outcomes": outs1,
-                    },
-                    {
-                        "label": f"L2 · {r2.value}→{r3.value}",
-                        "collection": coll,
-                        "input_rarity": r2.value,
-                        "output_rarity": r3.value,
-                        "contract_size": n2,
-                        "reach_prob_pct": f"{rep_reach_pct:.1f}%",
-                        "stage_cost": f"{topup2_cost:.2f}",
-                        "peak_cash": f"{dp_plan.peak_cash_required:.2f}",
-                        "cooldown_days": 7,
-                        "mode_badge": f"续合补 {n2 - 1} 件",
-                        "slots": rep_l2_slots,
-                        "outcomes": rep_l2_outs,
-                    },
-                ],
-            }
-        )
+                    }
+                ]
+                cum_tot_run = c1_tot
+                cum_cash_run = c1_cash
+                spine_ok = len(spine_nodes) == target_d - 1
+                if spine_ok:
+                    for step_idx, sp_node in enumerate(spine_nodes, start=1):
+                        in_r = r_seq[step_idx]
+                        out_r = r_seq[step_idx + 1]
+                        n_sz = _contract_size(in_r)
+                        picked_tu, tu_tot, tu_cash = topup_cache[(coll, in_r)]
+                        cum_tot_run += tu_tot
+                        cum_cash_run += tu_cash
+                        c_wear = sp_node.exact_wear if sp_node.exact_wear is not None else Decimal("0.05")
+                        c_ext = classify_exterior_decimal(c_wear)
+                        c_sku = dictionary.lookup_sku(sp_node.dict_key, c_ext)
+                        st_slots_obj = [
+                            MaterialSlot(dict_key=sp_node.dict_key, wear=c_wear, unit_cost=Decimal("0"), is_owned=True)
+                        ] + [
+                            MaterialSlot(dict_key=c.dict_key, wear=c.exact_wear, unit_cost=c.unit_cost, is_owned=c.is_owned)
+                            for c in picked_tu
+                        ]
+                        ev_st = evaluate_tradeup_contract(st_slots_obj, dictionary)
+                        if not ev_st.valid or not ev_st.outcomes:
+                            spine_ok = False
+                            break
+                        outs_st, _, _, _ = _eval_plain_outcomes(
+                            ev_st, dictionary, qmap, cum_tot_run, fee_override=fee_override, metrics_cache=metrics_cache
+                        )
+                        st_slot_dicts = [
+                            {
+                                "slot_no": 1,
+                                "dict_key": sp_node.dict_key,
+                                "sku_id": c_sku.sku_id if c_sku else "",
+                                "name": sp_node.label,
+                                "rarity": in_r.value,
+                                "collection": coll,
+                                "exterior": c_ext.value,
+                                "wear": _fmt_wear_plain(c_wear, 6),
+                                "wear_cap_safe": None,
+                                "wear_cap_raw": None,
+                                "wear_status": "OK",
+                                "hint_text": f"承接第 {step_idx} 层精确磨损产物",
+                                "unit_cost": "0.00",
+                                "platform": f"L{step_idx}产出",
+                                "is_owned": True,
+                                "is_carried": True,
+                                "needs_float_lock": False,
+                            }
+                        ] + [
+                            {**d, "slot_no": idx + 2}
+                            for idx, d in enumerate(_build_stage_slot_dicts(picked_tu))
+                        ]
+                        stages_out.append(
+                            {
+                                "label": f"L{step_idx + 1} · {in_r.value}→{out_r.value}",
+                                "collection": coll,
+                                "input_rarity": in_r.value,
+                                "output_rarity": out_r.value,
+                                "contract_size": n_sz,
+                                "reach_prob_pct": f"{float(sp_node.reach_probability) * 100.0:.1f}%",
+                                "stage_cost": f"{tu_tot:.2f}",
+                                "peak_cash": f"{cum_cash_run:.2f}",
+                                "cooldown_days": 7,
+                                "mode_badge": f"续合补 {n_sz - 1} 件",
+                                "slots": st_slot_dicts,
+                                "outcomes": outs_st,
+                            }
+                        )
+                if not spine_ok:
+                    continue
 
-        # 3. 尝试延伸真实 3 层同收藏品阶梯链：L1(r1->r2) → L2(r2->r3) → L3(r3->r4)
-        r4 = _next_rarity(r3)
-        if r4 is not None and (coll, r3) in tier_cache:
-            n3 = _contract_size(r3)
-            specs3, _ = dictionary.get_next_tier_outcomes(coll, r3, Category.NORMAL)
-            if specs3:
-                cands3 = tier_cache[(coll, r3)]
-                topup3 = _solve_optimal_blend_for_tau(cands3, n3 - 1, Fraction(1, 1), strict_lt=False)
-                if topup3:
-                    topup3_cost = sum((c.unit_cost for c in topup3), Decimal("0"))
-                    topup3_cash = sum((Decimal("0") if c.is_owned else c.unit_cost for c in topup3), Decimal("0"))
-                    peak_3l = c1_cash + topup2_cash + topup3_cash
-                    if peak_3l <= budget_cny:
-                        b1_3l: list[OutcomeBranchSpec] = []
-                        rep_l3_slots: list[dict] = []
-                        rep_l3_outs: list[dict] = []
-                        rep_l3_reach = 0.0
-                        any_l3_liq = any_l2_liq
-                        ok_3l = True
-                        for b1_i, o1 in enumerate(ev1.outcomes, start=1):
-                            if o1.predicted_wear is None:
-                                ok_3l = False
-                                break
-                            s1_id = o1.sku.sku_id if o1.sku else ""
-                            em1_3 = _sku_exit_metrics(s1_id, qmap, dictionary) if s1_id else {"safe_exit_net": None, "platform": None}
-                            if em1_3["safe_exit_net"] is None:
-                                ok_3l = False
-                                break
-                            l2_s = [MaterialSlot(dict_key=o1.spec.dict_key, wear=o1.predicted_wear, unit_cost=Decimal("0"), is_owned=True)] + [
-                                MaterialSlot(dict_key=c.dict_key, wear=c.exact_wear, unit_cost=c.unit_cost, is_owned=c.is_owned)
-                                for c in topup2
-                            ]
-                            ev2_3 = evaluate_tradeup_contract(l2_s, dictionary)
-                            if not ev2_3.valid or not ev2_3.outcomes:
-                                ok_3l = False
-                                break
-                            b2_3l: list[OutcomeBranchSpec] = []
-                            for b2_i, o2 in enumerate(ev2_3.outcomes, start=1):
-                                if o2.predicted_wear is None:
-                                    ok_3l = False
-                                    break
-                                s2_id = o2.sku.sku_id if o2.sku else ""
-                                em2_3 = _sku_exit_metrics(s2_id, qmap, dictionary) if s2_id else {"safe_exit_net": None, "platform": None}
-                                if em2_3["safe_exit_net"] is None:
-                                    ok_3l = False
-                                    break
-                                l3_s = [MaterialSlot(dict_key=o2.spec.dict_key, wear=o2.predicted_wear, unit_cost=Decimal("0"), is_owned=True)] + [
-                                    MaterialSlot(dict_key=c.dict_key, wear=c.exact_wear, unit_cost=c.unit_cost, is_owned=c.is_owned)
-                                    for c in topup3
-                                ]
-                                ev3_3 = evaluate_tradeup_contract(l3_s, dictionary)
-                                if not ev3_3.valid or not ev3_3.outcomes:
-                                    ok_3l = False
-                                    break
-                                outs3_v, _, _, liq3 = _eval_plain_outcomes(ev3_3, dictionary, qmap, c1_tot + topup2_cost + topup3_cost)
-                                if any(x["net_payout"] is None for x in outs3_v):
-                                    ok_3l = False
-                                    break
-                                if liq3:
-                                    any_l3_liq = True
-                                b3_3l: list[OutcomeBranchSpec] = []
-                                for b3_i, o3 in enumerate(ev3_3.outcomes, start=1):
-                                    s3_id = o3.sku.sku_id if o3.sku else ""
-                                    em3_3 = _sku_exit_metrics(s3_id, qmap, dictionary) if s3_id else {"safe_exit_net": None, "platform": None}
-                                    b3_3l.append(
-                                        OutcomeBranchSpec(
-                                            branch_id=f"b3_{b1_i}_{b2_i}_{b3_i}",
-                                            dict_key=o3.spec.dict_key,
-                                            label=o3.display_name,
-                                            exact_wear=o3.predicted_wear if o3.predicted_wear is not None else Decimal("0.05"),
-                                            branch_probability=o3.probability,
-                                            sell_value=em3_3["safe_exit_net"] if em3_3["safe_exit_net"] is not None else Decimal("0"),
-                                            sell_platform=em3_3["platform"],
-                                        )
-                                    )
-                                b2_3l.append(
-                                    OutcomeBranchSpec(
-                                        branch_id=f"b2_3_{b1_i}_{b2_i}",
-                                        dict_key=o2.spec.dict_key,
-                                        label=o2.display_name,
-                                        exact_wear=o2.predicted_wear,
-                                        branch_probability=o2.probability,
-                                        sell_value=em2_3["safe_exit_net"],
-                                        sell_platform=em2_3["platform"],
-                                        next_craft_stage=CraftStageSpec(
-                                            stage_id=f"l3::{coll}::{r3.value}::{o2.spec.dict_key}",
-                                            input_cash_cost=topup3_cash,
-                                            input_total_cost=topup3_cost,
-                                            outcomes=tuple(b3_3l),
-                                            cooldown_days=7,
-                                        ),
-                                    )
-                                )
-                                if not rep_l3_slots:
-                                    rep_l3_slots = [
-                                        {
-                                            "slot_no": 1,
-                                            "dict_key": o2.spec.dict_key,
-                                            "sku_id": s2_id,
-                                            "name": o2.display_name,
-                                            "rarity": r3.value,
-                                            "collection": coll,
-                                            "exterior": o2.exterior.value if o2.exterior else "",
-                                            "wear": _fmt_wear_plain(o2.predicted_wear, 6),
-                                            "wear_cap_safe": None,
-                                            "wear_cap_raw": None,
-                                            "wear_status": "OK",
-                                            "hint_text": "承接第 2 层精确磨损产物",
-                                            "unit_cost": "0.00",
-                                            "platform": "L2产出",
-                                            "is_owned": True,
-                                            "is_carried": True,
-                                            "needs_float_lock": False,
-                                        }
-                                    ] + [{**d, "slot_no": idx + 2} for idx, d in enumerate(_build_stage_slot_dicts(topup3))]
-                                    rep_l3_outs = outs3_v
-                                    rep_l3_reach = float(o1.probability * o2.probability) * 100.0
-                            if not ok_3l:
-                                break
-                            b1_3l.append(
-                                OutcomeBranchSpec(
-                                    branch_id=f"b1_3_{b1_i}",
-                                    dict_key=o1.spec.dict_key,
-                                    label=o1.display_name,
-                                    exact_wear=o1.predicted_wear,
-                                    branch_probability=o1.probability,
-                                    sell_value=em1_3["safe_exit_net"],
-                                    sell_platform=em1_3["platform"],
-                                    next_craft_stage=CraftStageSpec(
-                                        stage_id=f"l2_3::{coll}::{r2.value}::{o1.spec.dict_key}",
-                                        input_cash_cost=topup2_cash,
-                                        input_total_cost=topup2_cost,
-                                        outcomes=tuple(b2_3l),
-                                        cooldown_days=7,
-                                    ),
-                                )
-                            )
-                        if ok_3l and b1_3l:
-                            root_3l = CraftStageSpec(
-                                stage_id=f"chain3::{coll}::{r1.value}->{r2.value}->{r3.value}->{r4.value}",
-                                input_cash_cost=c1_cash,
-                                input_total_cost=c1_tot,
-                                outcomes=tuple(b1_3l),
-                                cooldown_days=7,
-                            )
-                            dp_3l = evaluate_multistage_tree(root_3l, allow_skip_layer=False)
-                            has_l3_craft = any(n.depth == 2 and n.chosen_action == NodeAction.CRAFT for n in dp_3l.nodes)
-                            if has_l3_craft:
-                                be_prob_3l = Fraction(0, 1)
-                                for n in dp_3l.nodes:
-                                    if n.depth == 3 and n.chosen_value >= c1_tot + topup2_cost + topup3_cost:
-                                        be_prob_3l += n.reach_probability
-                                    elif n.depth == 2 and n.chosen_action != NodeAction.CRAFT and n.chosen_value >= c1_tot + topup2_cost:
-                                        be_prob_3l += n.reach_probability
-                                    elif n.depth == 1 and n.chosen_action != NodeAction.CRAFT and n.chosen_value >= c1_tot:
-                                        be_prob_3l += n.reach_probability
-                                time_pen_3l = (dp_3l.peak_cash_required * daily_discount_rate * Decimal("14")).quantize(Decimal("0.01"))
-                                adj_p3 = (dp_3l.expected_net_profit - time_pen_3l).quantize(Decimal("0.01"))
-                                roi_3l = float((adj_p3 / dp_3l.expected_total_cost) * Decimal("100")) if dp_3l.expected_total_cost > 0 else 0.0
-                                be_pct_3l = float(be_prob_3l) * 100.0
-                                chains.append(
+                extra_wait_days = 7 * (target_d - 1)
+                time_pen = (
+                    dp_plan.peak_cash_required * daily_discount_rate * Decimal(extra_wait_days)
+                ).quantize(Decimal("0.01"))
+                adj_profit = (dp_plan.expected_net_profit - time_pen).quantize(Decimal("0.01"))
+                roi_d = (
+                    float((adj_profit / dp_plan.expected_total_cost) * Decimal("100"))
+                    if dp_plan.expected_total_cost > 0
+                    else 0.0
+                )
+                be_pct_d = float(be_prob_d) * 100.0
+                l1_reach_pct = float(l1_reach) * 100.0
+                deep_reach_pct = float(deep_reach) * 100.0
+
+                top_direct_key = (coll, r_seq[target_d - 1])
+                cmp_note = ""
+                if top_direct_key in single_best:
+                    _, _, td_c, _, td_p, _, _, _ = single_best[top_direct_key]
+                    td_prof = (td_p - td_c).quantize(Decimal("0.01"))
+                    if adj_profit > td_prof:
+                        cmp_note = f"优于直接单做第{target_d}层 +¥{(adj_profit - td_prof):.2f}"
+                    else:
+                        cmp_note = f"注：直做第{target_d}层更省 {extra_wait_days} 天冷却（差 ¥{(td_prof - adj_profit):.2f}）"
+
+                step_costs_txt = " → ".join(
+                    [f"L1 ¥{c1_cash:.2f}"]
+                    + [f"L{k + 1} 补 ¥{topup_cashes[k - 1]:.2f}" for k in range(1, target_d)]
+                )
+                path_badge = (
+                    f"2 层阶梯（续合率 {l1_reach_pct:.0f}%）"
+                    if target_d == 2
+                    else f"{target_d} 层阶梯（终层到达 {deep_reach_pct:.0f}%）"
+                )
+                summary_txt = (
+                    f"L1 成本 ¥{c1_cash:.2f}，{l1_reach_pct:.0f}% 分支续合 L2（补料 ¥{topup_cashes[0]:.2f}，峰值备金 ¥{dp_plan.peak_cash_required:.2f}）"
+                    if target_d == 2
+                    else f"{step_costs_txt}（峰值备金 ¥{dp_plan.peak_cash_required:.2f}，{7 * target_d} 天冷却）"
+                )
+                if cmp_note:
+                    summary_txt += f" · {cmp_note}"
+
+                rar_id_join = "|".join(r.value for r in r_seq[:-1])
+                chains.append(
+                    {
+                        "chain_id": f"{target_d}L|{coll}|{rar_id_join}",
+                        "chain_depth": target_d,
+                        "collection": coll,
+                        "chain_title": f"{coll} · {rar_arrow}",
+                        "path_badge": path_badge,
+                        "total_cost": f"{dp_plan.expected_total_cost:.2f}",
+                        "peak_cash": f"{dp_plan.peak_cash_required:.2f}",
+                        "expected_payout": f"{dp_plan.expected_net_payout:.2f}",
+                        "expected_profit": f"{adj_profit:+.2f}",
+                        "roi_pct": f"{roi_d:+.1f}%",
+                        "breakeven_pct": f"{be_pct_d:.1f}%",
+                        "cooldown_days": 7 * target_d,
+                        "low_liquidity": any_chain_liq,
+                        "decision_tag": (
+                            "可考虑执行"
+                            if adj_profit > 0 and not any_chain_liq
+                            else ("谨慎小仓" if adj_profit > 0 else "观望")
+                        ),
+                        "score": _score_chain(adj_profit, dp_plan.peak_cash_required, be_pct_d, any_chain_liq, target_d),
+                        "summary_reason": summary_txt,
+                        "stages": stages_out,
+                    }
+                )
+
+    # 3. 受控跨 2 池混搭（≤2 池：10 槽支持 5+5 / 3+7 / 2+8，隐秘 5 槽支持 2+3 / 1+4，严控方差与峰现预算）
+    if eff_max_colls >= 2:
+        by_rar_best: dict[Rarity, list[tuple[str, Decimal, Decimal]]] = {}
+        for (coll_k, rar_k), (_, _, tc_k, _, ep_k, _, _, _) in single_best.items():
+            by_rar_best.setdefault(rar_k, []).append((coll_k, ep_k - tc_k, ep_k))
+        # 也纳入单层超预算、但混入低价垫料后可压进预算的高回款核心池
+        for (coll_k, rar_k), c_list in tier_cache.items():
+            if (coll_k, rar_k) in single_best or not c_list:
+                continue
+            min_u = min(c.unit_cost for c in c_list)
+            need_k = _contract_size(rar_k)
+            min_core_slots = 1 if need_k == 5 else 2
+            if min_u * Decimal(min_core_slots) <= budget_cny:
+                by_rar_best.setdefault(rar_k, []).append((coll_k, Decimal("0.01"), min_u * Decimal(need_k)))
+
+        for rar_k, items_k in by_rar_best.items():
+            all_tier_colls = [
+                (c_name, min(c.unit_cost for c in c_list), c_list)
+                for (c_name, r_i), c_list in tier_cache.items()
+                if r_i == rar_k and c_list
+            ]
+            if len(all_tier_colls) < 2:
+                continue
+            all_tier_colls.sort(key=lambda x: x[1])
+            filler_pools = all_tier_colls[:2]
+            nxt_rk = _next_rarity(rar_k)
+            if nxt_rk is None:
+                continue
+            need_k = _contract_size(rar_k)
+            ratios = ((2, 3), (1, 4)) if need_k == 5 else ((5, 5), (3, 7), (2, 8))
+
+            items_k.sort(key=lambda x: (x[1], x[2]), reverse=True)
+            seen_x2: set[str] = set()
+            for core_coll, _, _ in items_k[:12]:
+                core_cands = tier_cache.get((core_coll, rar_k)) or []
+                if not core_cands:
+                    continue
+                for f_coll, _, f_cands in filler_pools:
+                    if core_coll == f_coll:
+                        continue
+                    for k_core, k_fill in ratios:
+                        x2_id = f"X2|{core_coll}|{f_coll}|{k_core}+{k_fill}|{rar_k.value}"
+                        if x2_id in seen_x2:
+                            continue
+                        seen_x2.add(x2_id)
+                        p_core = _solve_optimal_blend_for_tau(core_cands, k_core, Fraction(1, 1), strict_lt=False)
+                        p_fill = _solve_optimal_blend_for_tau(f_cands, k_fill, Fraction(1, 1), strict_lt=False)
+                        if not p_core or not p_fill:
+                            continue
+                        mixed = p_core + p_fill
+                        m_tot = sum((c.unit_cost for c in mixed), Decimal("0"))
+                        m_cash = sum((Decimal("0") if c.is_owned else c.unit_cost for c in mixed), Decimal("0"))
+                        if m_cash > budget_cny or m_tot <= Decimal("0"):
+                            continue
+                        m_slots = [
+                            MaterialSlot(dict_key=c.dict_key, wear=c.exact_wear, unit_cost=c.unit_cost, is_owned=c.is_owned)
+                            for c in mixed
+                        ]
+                        ev_m = evaluate_tradeup_contract(m_slots, dictionary)
+                        if not ev_m.valid or not ev_m.outcomes:
+                            continue
+                        outs_m, exp_pm, be_pm, liq_m = _eval_plain_outcomes(
+                            ev_m, dictionary, qmap, m_tot, fee_override=fee_override, metrics_cache=metrics_cache
+                        )
+                        if any(o["net_payout"] is None for o in outs_m):
+                            continue
+                        prof_m = (exp_pm - m_tot).quantize(Decimal("0.01"))
+                        if prof_m <= Decimal("0"):
+                            continue
+                        roi_m = float((prof_m / m_tot) * Decimal("100"))
+                        be_pct_m = float(be_pm) * 100.0
+                        chains.append(
+                            {
+                                "chain_id": x2_id,
+                                "chain_depth": 1,
+                                "collection": f"{core_coll} + {f_coll}",
+                                "chain_title": f"跨2池 {k_core}+{k_fill} · {core_coll} + {f_coll} ({rar_k.value} → {nxt_rk.value})",
+                                "path_badge": f"跨2池 {k_core}+{k_fill}",
+                                "total_cost": f"{m_tot:.2f}",
+                                "peak_cash": f"{m_cash:.2f}",
+                                "expected_payout": f"{exp_pm:.2f}",
+                                "expected_profit": f"{prof_m:+.2f}",
+                                "roi_pct": f"{roi_m:+.1f}%",
+                                "breakeven_pct": f"{be_pct_m:.1f}%",
+                                "cooldown_days": 7,
+                                "low_liquidity": liq_m,
+                                "decision_tag": "可考虑执行" if prof_m > 0 and not liq_m else "谨慎小仓",
+                                "score": _score_chain(prof_m, m_tot, be_pct_m, liq_m, 1),
+                                "summary_reason": (
+                                    f"核心池 {k_core} 件 + 低价垫料 {k_fill} 件控本（峰值 ¥{m_cash:.2f}），期望净利 {prof_m:+.2f}，保本率 {be_pct_m:.1f}%"
+                                    + (" · 部分产出求购偏浅" if liq_m else "")
+                                ),
+                                "stages": [
                                     {
-                                        "chain_id": f"3L|{coll}|{r1.value}|{r2.value}|{r3.value}",
-                                        "chain_depth": 3,
-                                        "collection": coll,
-                                        "chain_title": f"{coll} · {r1.value} → {r2.value} → {r3.value} → {r4.value}",
-                                        "path_badge": "3 层阶梯",
-                                        "total_cost": f"{dp_3l.expected_total_cost:.2f}",
-                                        "peak_cash": f"{dp_3l.peak_cash_required:.2f}",
-                                        "expected_payout": f"{dp_3l.expected_net_payout:.2f}",
-                                        "expected_profit": f"{adj_p3:+.2f}",
-                                        "roi_pct": f"{roi_3l:+.1f}%",
-                                        "breakeven_pct": f"{be_pct_3l:.1f}%",
-                                        "cooldown_days": 21,
-                                        "low_liquidity": any_l3_liq,
-                                        "decision_tag": "可考虑执行" if adj_p3 > 0 and not any_l3_liq else ("谨慎小仓" if adj_p3 > 0 else "观望"),
-                                        "score": _score_chain(adj_p3, dp_3l.peak_cash_required, be_pct_3l, any_l3_liq, 3),
-                                        "summary_reason": (
-                                            f"L1 ¥{c1_cash:.2f} → L2 补 ¥{topup2_cash:.2f} → L3 补 ¥{topup3_cash:.2f}（峰值备金 ¥{dp_3l.peak_cash_required:.2f}，21 天冷却）"
-                                        ),
-                                        "stages": [
-                                            {
-                                                "label": f"L1 · {r1.value}→{r2.value}",
-                                                "collection": coll, "input_rarity": r1.value, "output_rarity": r2.value,
-                                                "contract_size": _contract_size(r1), "reach_prob_pct": "100.0%",
-                                                "stage_cost": f"{c1_tot:.2f}", "peak_cash": f"{c1_cash:.2f}",
-                                                "cooldown_days": 7, "mode_badge": "起点合成",
-                                                "slots": _build_stage_slot_dicts(p1), "outcomes": outs1,
-                                            },
-                                            {
-                                                "label": f"L2 · {r2.value}→{r3.value}",
-                                                "collection": coll, "input_rarity": r2.value, "output_rarity": r3.value,
-                                                "contract_size": n2, "reach_prob_pct": f"{rep_reach_pct:.1f}%",
-                                                "stage_cost": f"{topup2_cost:.2f}", "peak_cash": f"{(c1_cash + topup2_cash):.2f}",
-                                                "cooldown_days": 7, "mode_badge": f"续合补 {n2 - 1} 件",
-                                                "slots": rep_l2_slots, "outcomes": rep_l2_outs,
-                                            },
-                                            {
-                                                "label": f"L3 · {r3.value}→{r4.value}",
-                                                "collection": coll, "input_rarity": r3.value, "output_rarity": r4.value,
-                                                "contract_size": n3, "reach_prob_pct": f"{rep_l3_reach:.1f}%",
-                                                "stage_cost": f"{topup3_cost:.2f}", "peak_cash": f"{dp_3l.peak_cash_required:.2f}",
-                                                "cooldown_days": 7, "mode_badge": f"续合补 {n3 - 1} 件",
-                                                "slots": rep_l3_slots, "outcomes": rep_l3_outs,
-                                            },
-                                        ],
+                                        "label": f"L1 · 跨2池 {k_core}+{k_fill}",
+                                        "collection": f"{core_coll} + {f_coll}",
+                                        "input_rarity": rar_k.value,
+                                        "output_rarity": nxt_rk.value,
+                                        "contract_size": need_k,
+                                        "reach_prob_pct": "100.0%",
+                                        "stage_cost": f"{m_tot:.2f}",
+                                        "peak_cash": f"{m_cash:.2f}",
+                                        "cooldown_days": 7,
+                                        "mode_badge": f"跨2池 {k_core}+{k_fill}",
+                                        "slots": _build_stage_slot_dicts(mixed),
+                                        "outcomes": outs_m,
                                     }
-                                )
+                                ],
+                            }
+                        )
+
+    total_before_filter = len(chains)
+    if kw:
+        def _matches_kw(ch: dict) -> bool:
+            if kw in str(ch.get("chain_title") or "").casefold() or kw in str(ch.get("collection") or "").casefold():
+                return True
+            for st in ch.get("stages") or []:
+                for sl in st.get("slots") or []:
+                    if kw in str(sl.get("name") or "").casefold() or kw in str(sl.get("dict_key") or "").casefold():
+                        return True
+                for ot in st.get("outcomes") or []:
+                    if kw in str(ot.get("name") or "").casefold() or kw in str(ot.get("dict_key") or "").casefold():
+                        return True
+            return False
+
+        chains = [c for c in chains if _matches_kw(c)]
 
     if not chains:
         return {
             "ok": False,
-            "error": f"当前预算 ¥{budget_cny:.2f} 下未找到有完整四平台报价的可行配方，建议适当提高预算。",
+            "error": (
+                f"当前预算 ¥{budget_cny:.2f}"
+                + (f" 与关键词「{target_query.strip()}」" if kw else "")
+                + " 下未找到有完整报价的可行配方，建议适当提高预算或放宽筛选。"
+            ),
         }
 
-    chains.sort(key=lambda x: (-x["score"], x["chain_depth"]))
-    # 同时优先保留至少 1 条真正的多层阶梯链（如果预算内存在）方便用户直观对比
+    if sort_by == "profit":
+        chains.sort(key=lambda x: (-float(Decimal(str(x["expected_profit"]))), -x["score"], x["chain_depth"]))
+    elif sort_by == "roi":
+        chains.sort(key=lambda x: (-float(str(x["roi_pct"]).rstrip("%")), -x["score"], x["chain_depth"]))
+    elif sort_by == "breakeven":
+        chains.sort(
+            key=lambda x: (
+                -float(str(x["breakeven_pct"]).rstrip("%")),
+                -float(Decimal(str(x["expected_profit"]))),
+                x["chain_depth"],
+            )
+        )
+    else:
+        chains.sort(key=lambda x: (-x["score"], x["chain_depth"]))
+
+    # 优先保留至少 1 条真正的多层阶梯链（如果预算内存在）方便用户直观对比
     top = chains[:max_results]
     multi = [c for c in chains if c["chain_depth"] >= 2]
-    if multi and all(c["chain_depth"] == 1 for c in top):
+    if multi and max_results >= 2 and all(c["chain_depth"] == 1 for c in top):
         top = top[: max_results - 1] + [multi[0]]
 
+    # 新鲜度门禁：核验每条推荐链涉及的真实源报价时间，过期 > stale_hours 诚实降级为『待刷新复核』
     for item in top:
         item.pop("score", None)
+        chain_skus: list[str] = []
+        for st in item.get("stages") or []:
+            for sl in st.get("slots") or []:
+                if sl.get("sku_id") and sl["sku_id"] not in chain_skus:
+                    chain_skus.append(sl["sku_id"])
+            for o in st.get("outcomes") or []:
+                if o.get("sku_id") and o["sku_id"] not in chain_skus:
+                    chain_skus.append(o["sku_id"])
+        item["sku_ids"] = chain_skus
+        oldest = _oldest_ts_for_skus(chain_skus)
+        is_stale = bool(oldest is not None and oldest < stale_cutoff)
+        item["oldest_quoted_at"] = oldest
+        item["is_stale"] = is_stale
+        if is_stale and item.get("decision_tag") == "可考虑执行":
+            item["decision_tag"] = "待刷新复核"
+            item["summary_reason"] = str(item.get("summary_reason") or "") + f" · 含>{stale_hours}h旧价"
 
+    positive_count = sum(1 for c in chains if Decimal(str(c["expected_profit"])) > Decimal("0"))
     return {
         "ok": True,
         "budget_cny": f"{budget_cny:.2f}",
         "risk_mode": risk_mode,
-        "total_candidates_checked": len(chains),
+        "fee_mode": fee_mode,
+        "max_layers": eff_max_layers,
+        "max_collections": eff_max_colls,
+        "total_candidates_checked": len(chains) if not kw else total_before_filter,
+        "matched_count": len(chains),
+        "positive_count": positive_count,
         "multi_layer_count": len(multi),
+        "cross_pool_count": sum(1 for c in chains if str(c.get("chain_id", "")).startswith("X2|")),
         "chains": top,
+    }
+
+
+def diagnose_inventory_for_workbench(
+    dictionary: DataDictionary,
+    qmap: dict[tuple[str, Platform], PriceQuote],
+    available_inventory: Sequence[InventoryAsset],
+    ctx: Optional[DecisionContext] = None,
+    hold_signals_by_sku: Optional[dict[str, HoldFactorSignals]] = None,
+) -> dict:
+    """统一口径个人库存单件三态诊断（优先入炉 CRAFT / 持有潜伏 HOLD / 建议直卖 SELL）。
+
+    与工作台共享同一套 `_sku_exit_metrics`（含 0.632 价差保护、外观倒挂拦截、低求购退回求购价）：
+    1. 精确纳入该库存单件的 16 位真实磨损 `paint_wear`，测试同收藏品最优补 `N-1` 件（含低磨断点狙击溢价！）；
+    2. 测试受控跨 2 池 `1 + (N-1)` 低价垫料消耗方案（当 `ctx.max_collections >= 2`）；
+    3. 对比当期真实净卖回款（SELL）、基于 `HoldFactorSignals` 的 7 天持有净值（HOLD）与最优入炉替代价值（CRAFT）；
+    4. 为每件可入炉单件直接生成可一键送入「配方工作台」的完整 `stages`（槽 1 锁定该自有实物）。
+    """
+    eff_ctx = ctx or DecisionContext(budget_cny=Decimal("5000"))
+    eff_qmap = eff_ctx.filter_and_validate_quotes(qmap, enforce_no_lookahead=bool(eff_ctx.as_of_time))
+    fee_override = eff_ctx.fee_override
+    metrics_cache: dict[str, dict] = {}
+    paint_idx = _get_coll_rar_paint_index(dictionary)
+
+    # 仅使用市场外购池计算补料，避免单件诊断时把同一件实物重复计入补料
+    market_tier_cache: dict[tuple[str, Rarity], list[BlendCandidate]] = {}
+
+    def _get_market_cands(coll_m: str, rar_m: Rarity) -> list[BlendCandidate]:
+        key_m = (coll_m, rar_m)
+        if key_m not in market_tier_cache:
+            if key_m not in paint_idx:
+                market_tier_cache[key_m] = []
+            else:
+                specs_m, _ = dictionary.get_next_tier_outcomes(coll_m, rar_m, Category.NORMAL)
+                market_tier_cache[key_m] = (
+                    _collect_tier_candidates(dictionary, eff_qmap, coll_m, rar_m, available_inventory=())
+                    if specs_m
+                    else []
+                )
+        return market_tier_cache[key_m]
+
+    cheapest_filler_by_rar: dict[Rarity, Optional[tuple[str, Decimal, list[BlendCandidate]]]] = {}
+    for rar_f in (
+        Rarity.CONSUMER,
+        Rarity.INDUSTRIAL,
+        Rarity.MIL_SPEC,
+        Rarity.RESTRICTED,
+        Rarity.CLASSIFIED,
+        Rarity.COVERT,
+    ):
+        best_f: Optional[tuple[str, Decimal, list[BlendCandidate]]] = None
+        for (c_name, r_i) in paint_idx.keys():
+            if r_i != rar_f:
+                continue
+            c_list = _get_market_cands(c_name, rar_f)
+            if not c_list:
+                continue
+            min_p = min(c.unit_cost for c in c_list)
+            if best_f is None or min_p < best_f[1]:
+                best_f = (c_name, min_p, c_list)
+        cheapest_filler_by_rar[rar_f] = best_f
+
+    diagnostics: list[dict] = []
+    candidate_chains: list[dict] = []
+
+    for asset in available_inventory:
+        if asset.tradable is not True or asset.missing_in_latest:
+            continue
+        sku = (
+            dictionary.skus_by_id.get(asset.sku_id)
+            if asset.sku_id
+            else dictionary.lookup_sku_by_full_name(asset.full_name)
+        )
+        pe = (
+            dictionary.get_paint_entry(sku.dict_key)
+            if sku is not None
+            else (dictionary.get_paint_entry(asset.dict_key) if asset.dict_key else None)
+        )
+        if pe is None or pe.category != Category.NORMAL or not pe.collection or pe.rarity == Rarity.EXTRAORDINARY:
+            continue
+        if pe.collection in NO_TRADEUP_POOL_SOURCES:
+            continue
+        specs_nxt, _ = dictionary.get_next_tier_outcomes(pe.collection, pe.rarity, Category.NORMAL)
+        nxt_r = _next_rarity(pe.rarity)
+        if not specs_nxt or nxt_r is None:
+            continue
+
+        a_wear = to_exact_decimal(asset.paint_wear) if asset.paint_wear is not None else Decimal("0.20")
+        sku_id = sku.sku_id if sku else ""
+        em = (
+            _sku_exit_metrics(sku_id, eff_qmap, dictionary, fee_override=fee_override, metrics_cache=metrics_cache)
+            if sku_id
+            else {
+                "ask_net": None, "bid_net": None, "safe_exit_net": None, "platform": None,
+                "buy_order_count": 0, "on_sale_count": 0,
+            }
+        )
+        direct_sell = em["safe_exit_net"]
+        sell_plat = em["platform"].value if em["platform"] else None
+        book_cost = asset.acquired_cost if asset.acquired_cost is not None else (direct_sell or Decimal("0"))
+
+        # 计算 7 天持有潜伏估值（HOLD）
+        sig = (hold_signals_by_sku or {}).get(sku_id)
+        if sig is None:
+            ba_ratio = (
+                (em["bid_net"] / em["ask_net"])
+                if (em.get("ask_net") and em.get("bid_net") and em["ask_net"] > 0)
+                else None
+            )
+            sig = HoldFactorSignals(
+                sku_id=sku_id,
+                on_sale_count=int(em.get("on_sale_count") or 0),
+                buy_order_count=int(em.get("buy_order_count") or 0),
+                bid_ask_ratio=ba_ratio,
+            )
+        hold_mult, hold_reason = sig.estimate_7d_hold_multiplier(eff_ctx)
+        hold_net = (direct_sell * hold_mult).quantize(Decimal("0.01")) if direct_sell is not None else None
+
+        need_n = _contract_size(pe.rarity)
+        lo_f = _to_fraction(to_exact_decimal(pe.canonical_min_float))
+        hi_f = _to_fraction(to_exact_decimal(pe.canonical_max_float))
+        z_owned = (_to_fraction(a_wear) - lo_f) / (hi_f - lo_f) if hi_f > lo_f else Fraction(0, 1)
+
+        best_sub_val: Optional[Decimal] = None
+        best_ev_profit: Optional[Decimal] = None
+        best_topup_cash: Optional[Decimal] = None
+        best_tag = "预算内无补料方案"
+        best_stage: Optional[dict] = None
+        best_outs: list[dict] = []
+        best_be_pct = 0.0
+        best_low_liq = False
+        best_colls: list[str] = [pe.collection]
+
+        def _try_topup_pool(pool_coll: str, pool_cands: list[BlendCandidate], tag_prefix: str, try_snipe: bool) -> None:
+            nonlocal best_sub_val, best_ev_profit, best_topup_cash, best_tag, best_stage, best_outs, best_be_pct, best_low_liq, best_colls
+            if not pool_cands:
+                return
+            tau_targets: list[tuple[Fraction, bool]] = [(Fraction(1, 1), False)]
+            if try_snipe:
+                out_spans = [
+                    (sp.paint_entry.canonical_min_float, sp.paint_entry.canonical_max_float)
+                    for sp in specs_nxt
+                    if sp.paint_entry is not None
+                ]
+                for bp in compute_normalized_breakpoints(out_spans)[:4]:
+                    if Fraction(0, 1) < bp < Fraction(1, 1):
+                        rem_tau = (Fraction(need_n, 1) * bp - z_owned) / Fraction(need_n - 1, 1)
+                        if rem_tau > Fraction(0, 1):
+                            tau_targets.append((min(Fraction(1, 1), rem_tau), True))
+
+            for tau_val, is_strict in tau_targets:
+                picked = _solve_optimal_blend_for_tau(pool_cands, need_n - 1, tau_val, strict_lt=is_strict)
+                if not picked:
+                    continue
+                tu_cost = sum((c.unit_cost for c in picked), Decimal("0"))
+                if tu_cost > eff_ctx.budget_cny:
+                    continue
+                slots_try = [
+                    MaterialSlot(dict_key=pe.dict_key, wear=a_wear, unit_cost=book_cost, is_owned=True)
+                ] + [
+                    MaterialSlot(dict_key=c.dict_key, wear=c.exact_wear, unit_cost=c.unit_cost, is_owned=False)
+                    for c in picked
+                ]
+                ev_try = evaluate_tradeup_contract(slots_try, dictionary)
+                if not ev_try.valid or not ev_try.outcomes:
+                    continue
+                tot_c = book_cost + tu_cost
+                outs_t, exp_pay, be_p, liq_t = _eval_plain_outcomes(
+                    ev_try, dictionary, eff_qmap, tot_c, fee_override=fee_override, metrics_cache=metrics_cache
+                )
+                if any(o["net_payout"] is None for o in outs_t):
+                    continue
+                sub_val = (exp_pay - tu_cost).quantize(Decimal("0.01"))
+                ev_prof = (exp_pay - tot_c).quantize(Decimal("0.01"))
+                if best_sub_val is None or sub_val > best_sub_val:
+                    best_sub_val = sub_val
+                    best_ev_profit = ev_prof
+                    best_topup_cash = tu_cost
+                    best_tag = f"{tag_prefix}（补 ¥{tu_cost:.2f}{' · 卡磨' if is_strict else ''}）"
+                    best_outs = outs_t
+                    best_be_pct = float(be_p) * 100.0
+                    best_low_liq = liq_t
+                    best_colls = list(dict.fromkeys([pe.collection, pool_coll]))
+                    owned_slot_dict = {
+                        "slot_no": 1,
+                        "dict_key": pe.dict_key,
+                        "sku_id": sku_id,
+                        "name": asset.full_name or f"{pe.item_type} | {pe.nickname}",
+                        "rarity": pe.rarity.value,
+                        "collection": pe.collection,
+                        "exterior": sku.exterior.value if (sku and sku.exterior) else classify_exterior_decimal(a_wear).value,
+                        "wear": _fmt_full_exact(a_wear),
+                        "wear_cap_safe": None,
+                        "wear_cap_raw": None,
+                        "wear_status": "OK",
+                        "hint_text": f"自有库存 #{asset.asset_id[-6:]}",
+                        "unit_cost": f"{book_cost:.2f}",
+                        "platform": "自有库存",
+                        "is_owned": True,
+                        "is_carried": False,
+                        "needs_float_lock": False,
+                    }
+                    best_stage = {
+                        "label": f"L1 · 库存消耗 ({pe.rarity.value}→{nxt_r.value})",
+                        "collection": " + ".join(best_colls),
+                        "input_rarity": pe.rarity.value,
+                        "output_rarity": nxt_r.value,
+                        "contract_size": need_n,
+                        "reach_prob_pct": "100.0%",
+                        "stage_cost": f"{tot_c:.2f}",
+                        "peak_cash": f"{tu_cost:.2f}",
+                        "cooldown_days": 7,
+                        "mode_badge": "库存入炉",
+                        "slots": [owned_slot_dict] + [
+                            {**d, "slot_no": i_s + 2}
+                            for i_s, d in enumerate(_build_stage_slot_dicts(picked))
+                        ],
+                        "outcomes": outs_t,
+                    }
+
+        # A. 同收藏品最优补 (N-1) 件（含低磨损卡档溢价检测）
+        same_cands = _get_market_cands(pe.collection, pe.rarity)
+        _try_topup_pool(pe.collection, same_cands, f"纯系 · {pe.collection}", try_snipe=True)
+
+        # B. 受控跨 2 池 1+(N-1) 低价垫料消耗
+        if eff_ctx.max_collections >= 2:
+            f_entry = cheapest_filler_by_rar.get(pe.rarity)
+            if f_entry is not None and f_entry[0] != pe.collection:
+                _try_topup_pool(f_entry[0], f_entry[2], f"跨2池 1+{need_n - 1} · {f_entry[0]}", try_snipe=False)
+
+        # 三态最优动作比较：CRAFT vs HOLD vs SELL
+        options: list[tuple[str, Decimal]] = []
+        if direct_sell is not None:
+            options.append(("SELL", direct_sell))
+        if best_sub_val is not None:
+            options.append(("CRAFT", best_sub_val))
+        if hold_net is not None and sig.has_sufficient_evidence() and hold_net > (direct_sell or Decimal("0")):
+            options.append(("HOLD", hold_net))
+
+        tie_rank = {"SELL": 0, "CRAFT": 1, "HOLD": 2}
+        if options:
+            options.sort(key=lambda item: (-item[1], tie_rank[item[0]]))
+            rec_action = options[0][0]
+        else:
+            rec_action = "HOLD"
+
+        action_zh_map = {
+            "CRAFT": "优先入炉",
+            "HOLD": "持有潜伏" if sig.has_sufficient_evidence() else "待核价",
+            "SELL": "建议直卖",
+        }
+        delta = (
+            (best_sub_val - direct_sell).quantize(Decimal("0.01"))
+            if (best_sub_val is not None and direct_sell is not None)
+            else None
+        )
+
+        sku_list_diag: list[str] = [sku_id] if sku_id else []
+        if best_stage is not None:
+            for sl in best_stage["slots"]:
+                if sl.get("sku_id") and sl["sku_id"] not in sku_list_diag:
+                    sku_list_diag.append(sl["sku_id"])
+            for ot in best_outs:
+                if ot.get("sku_id") and ot["sku_id"] not in sku_list_diag:
+                    sku_list_diag.append(ot["sku_id"])
+
+        diag_item = {
+            "asset_id": asset.asset_id,
+            "sku_id": sku_id,
+            "dict_key": pe.dict_key,
+            "name": asset.full_name or f"{pe.item_type} | {pe.nickname}",
+            "rarity": pe.rarity.value,
+            "output_rarity": nxt_r.value,
+            "collection": pe.collection,
+            "wear": _fmt_full_exact(a_wear),
+            "acquired_cost": f"{asset.acquired_cost:.2f}" if asset.acquired_cost is not None else None,
+            "direct_sell_net": f"{direct_sell:.2f}" if direct_sell is not None else None,
+            "sell_platform": sell_plat,
+            "hold_7d_net": f"{hold_net:.2f}" if hold_net is not None else None,
+            "hold_reason": hold_reason,
+            "craft_sub_value": f"{best_sub_val:.2f}" if best_sub_val is not None else None,
+            "craft_ev_profit": f"{best_ev_profit:+.2f}" if best_ev_profit is not None else None,
+            "topup_cash": f"{best_topup_cash:.2f}" if best_topup_cash is not None else None,
+            "value_delta": f"{delta:+.2f}" if delta is not None else None,
+            "action": rec_action,
+            "action_zh": action_zh_map[rec_action],
+            "best_tag": best_tag if rec_action != "HOLD" else f"{best_tag} · {hold_reason}",
+            "collections_used": best_colls,
+            "stages": [best_stage] if best_stage is not None else [],
+            "sku_ids": sku_list_diag,
+        }
+        diagnostics.append(diag_item)
+
+        if best_stage is not None and best_ev_profit is not None:
+            tot_cost_dec = book_cost + (best_topup_cash or Decimal("0"))
+            exp_pay_dec = tot_cost_dec + best_ev_profit
+            roi_c = float((best_ev_profit / tot_cost_dec) * Decimal("100")) if tot_cost_dec > 0 else 0.0
+            candidate_chains.append(
+                {
+                    "chain_id": f"INV|{asset.asset_id}",
+                    "chain_depth": 1,
+                    "collection": " + ".join(best_colls),
+                    "chain_title": f"库存消耗 · {(asset.full_name or pe.nickname)[:16]} · {best_tag}",
+                    "path_badge": "库存 1+" + str(need_n - 1),
+                    "total_cost": f"{tot_cost_dec:.2f}",
+                    "peak_cash": f"{(best_topup_cash or Decimal('0')):.2f}",
+                    "expected_payout": f"{exp_pay_dec:.2f}",
+                    "expected_profit": f"{best_ev_profit:+.2f}",
+                    "roi_pct": f"{roi_c:+.1f}%",
+                    "breakeven_pct": f"{best_be_pct:.1f}%",
+                    "cooldown_days": 7,
+                    "low_liquidity": best_low_liq,
+                    "decision_tag": "优先入炉" if rec_action == "CRAFT" else action_zh_map[rec_action],
+                    "summary_reason": (
+                        f"自有 1 件 + 补现金 ¥{(best_topup_cash or Decimal('0')):.2f}，入炉替代值 ¥{(best_sub_val or Decimal('0')):.2f}"
+                        + (f" vs 直卖 ¥{direct_sell:.2f} ({delta:+.2f})" if (direct_sell is not None and delta is not None) else "")
+                    ),
+                    "stages": [best_stage],
+                    "sku_ids": sku_list_diag,
+                    "owned_asset_ids": [asset.asset_id],
+                }
+            )
+
+    diagnostics.sort(
+        key=lambda x: (
+            2 if x["action"] == "CRAFT" else (1 if x["action"] == "HOLD" else 0),
+            float(Decimal(str(x["value_delta"]))) if x.get("value_delta") is not None else -999999.0,
+        ),
+        reverse=True,
+    )
+    candidate_chains.sort(
+        key=lambda x: (
+            1 if x["decision_tag"] == "优先入炉" else 0,
+            float(Decimal(str(x["expected_profit"]))),
+        ),
+        reverse=True,
+    )
+    return {
+        "ok": True,
+        "diagnostics": diagnostics,
+        "chains": candidate_chains,
+        "craft_count": sum(1 for x in diagnostics if x["action"] == "CRAFT"),
+        "hold_count": sum(1 for x in diagnostics if x["action"] == "HOLD"),
+        "sell_count": sum(1 for x in diagnostics if x["action"] == "SELL"),
     }

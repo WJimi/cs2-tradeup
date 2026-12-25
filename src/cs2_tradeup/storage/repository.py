@@ -53,8 +53,11 @@ class TradeUpRepository:
 
     def __init__(self, db_path: str | Path = ":memory:") -> None:
         self.db_path = str(db_path)
-        self.conn = sqlite3.connect(self.db_path)
+        self.conn = sqlite3.connect(self.db_path, timeout=15.0)
         self.conn.row_factory = sqlite3.Row
+        if self.db_path != ":memory:":
+            self.conn.execute("PRAGMA journal_mode = WAL;")
+            self.conn.execute("PRAGMA synchronous = NORMAL;")
         self.conn.execute("PRAGMA foreign_keys = ON;")
         self._init_schema()
 
@@ -174,8 +177,40 @@ class TradeUpRepository:
     # ------------------------------------------------------------------
 
     def insert_price_quotes(self, quotes: list[PriceQuote]) -> None:
-        """批量保存行情快照（在售量为 0 时强制最低在售价置空，不覆盖历史报价）。"""
-        payload = []
+        """批量保存行情快照（变更增量写入 item_price_quotes + 小时 OHLC 归档 + 热表刷新）。"""
+        if not quotes:
+            return
+        hot_table_map = {
+            Platform.BUFF: "price_quotes_buff",
+            Platform.UU: "price_quotes_uu",
+            Platform.C5: "price_quotes_c5",
+            Platform.ECO: "price_quotes_eco",
+        }
+        prev_hot: dict[tuple[str, str], tuple[Optional[str], Optional[str], str, str]] = {}
+        plats_present = {q.platform for q in quotes if q.platform in hot_table_map}
+        unique_skus = list({q.sku_id for q in quotes})
+        for plat_p in plats_present:
+            tbl = hot_table_map[plat_p]
+            if len(unique_skus) <= 400:
+                ph = ",".join("?" for _ in unique_skus)
+                cur = self.conn.execute(
+                    f"SELECT sku_id, lowest_ask, highest_bid, quote_status, quoted_at FROM {tbl} WHERE sku_id IN ({ph})",
+                    unique_skus,
+                )
+            else:
+                cur = self.conn.execute(
+                    f"SELECT sku_id, lowest_ask, highest_bid, quote_status, quoted_at FROM {tbl}"
+                )
+            for r in cur.fetchall():
+                prev_hot[(r["sku_id"], plat_p.value)] = (
+                    r["lowest_ask"],
+                    r["highest_bid"],
+                    r["quote_status"] or "ok",
+                    r["quoted_at"] or "",
+                )
+
+        delta_payload = []
+        ohlc_payload = []
         for q in quotes:
             lowest = q.lowest_ask
             status = q.quote_status
@@ -183,32 +218,101 @@ class TradeUpRepository:
                 lowest = None
                 if status == "ok":
                     status = "zero_on_sale"
-            payload.append(
-                (
-                    q.sku_id,
-                    q.platform.value,
-                    q.quoted_at,
-                    str(lowest) if lowest is not None else None,
-                    str(q.highest_bid) if q.highest_bid is not None else None,
-                    q.on_sale_count,
-                    q.buy_order_count,
-                    q.recent_turnover,
-                    q.currency,
-                    status,
-                    q.data_source,
-                    q.extra_note,
-                )
+            low_s = str(lowest) if lowest is not None else None
+            bid_s = str(q.highest_bid) if q.highest_bid is not None else None
+            key_sp = (q.sku_id, q.platform.value)
+            prev = prev_hot.get(key_sp)
+
+            # 仅当首次出现、价格/求购/状态发生真实变化，或回填更早历史时，才追加进 item_price_quotes
+            should_append = (
+                prev is None
+                or (q.quoted_at and prev[3] and q.quoted_at < prev[3])
+                or (low_s, bid_s, status) != (prev[0], prev[1], prev[2])
             )
-        self.conn.executemany(
-            """
-            INSERT INTO item_price_quotes(
-                sku_id, platform, quoted_at, lowest_ask, highest_bid,
-                on_sale_count, buy_order_count, recent_turnover,
-                currency, quote_status, data_source, extra_note
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            payload,
-        )
+            if should_append:
+                delta_payload.append(
+                    (
+                        q.sku_id,
+                        q.platform.value,
+                        q.quoted_at,
+                        low_s,
+                        bid_s,
+                        q.on_sale_count,
+                        q.buy_order_count,
+                        q.recent_turnover,
+                        q.currency,
+                        status,
+                        q.data_source,
+                        q.extra_note,
+                    )
+                )
+            if prev is None or not prev[3] or q.quoted_at >= prev[3]:
+                prev_hot[key_sp] = (low_s, bid_s, status, q.quoted_at)
+
+            hb = (q.quoted_at[:13] + ":00:00Z") if (q.quoted_at and len(q.quoted_at) >= 13) else (q.quoted_at or "")
+            if hb:
+                ohlc_payload.append(
+                    (
+                        q.sku_id,
+                        q.platform.value,
+                        hb,
+                        low_s,
+                        low_s,
+                        low_s,
+                        low_s,
+                        bid_s,
+                        q.on_sale_count,
+                        q.buy_order_count,
+                        q.quoted_at,
+                    )
+                )
+
+        if delta_payload:
+            self.conn.executemany(
+                """
+                INSERT INTO item_price_quotes(
+                    sku_id, platform, quoted_at, lowest_ask, highest_bid,
+                    on_sale_count, buy_order_count, recent_turnover,
+                    currency, quote_status, data_source, extra_note
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                delta_payload,
+            )
+        if ohlc_payload:
+            self.conn.executemany(
+                """
+                INSERT INTO quote_hourly_ohlc(
+                    sku_id, platform, hour_bucket,
+                    open_ask, min_ask, max_ask, close_ask, close_bid,
+                    on_sale_count, buy_order_count, sample_count, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+                ON CONFLICT(sku_id, platform, hour_bucket) DO UPDATE SET
+                    min_ask = CASE
+                        WHEN excluded.min_ask IS NULL THEN quote_hourly_ohlc.min_ask
+                        WHEN quote_hourly_ohlc.min_ask IS NULL
+                             OR CAST(excluded.min_ask AS REAL) < CAST(quote_hourly_ohlc.min_ask AS REAL)
+                        THEN excluded.min_ask
+                        ELSE quote_hourly_ohlc.min_ask
+                    END,
+                    max_ask = CASE
+                        WHEN excluded.max_ask IS NULL THEN quote_hourly_ohlc.max_ask
+                        WHEN quote_hourly_ohlc.max_ask IS NULL
+                             OR CAST(excluded.max_ask AS REAL) > CAST(quote_hourly_ohlc.max_ask AS REAL)
+                        THEN excluded.max_ask
+                        ELSE quote_hourly_ohlc.max_ask
+                    END,
+                    close_ask = COALESCE(excluded.close_ask, quote_hourly_ohlc.close_ask),
+                    close_bid = COALESCE(excluded.close_bid, quote_hourly_ohlc.close_bid),
+                    on_sale_count = COALESCE(excluded.on_sale_count, quote_hourly_ohlc.on_sale_count),
+                    buy_order_count = COALESCE(excluded.buy_order_count, quote_hourly_ohlc.buy_order_count),
+                    sample_count = quote_hourly_ohlc.sample_count + 1,
+                    updated_at = CASE
+                        WHEN excluded.updated_at >= quote_hourly_ohlc.updated_at THEN excluded.updated_at
+                        ELSE quote_hourly_ohlc.updated_at
+                    END
+                """,
+                ohlc_payload,
+            )
         self.conn.commit()
         self.upsert_platform_quote_tables(quotes)
 
@@ -910,7 +1014,7 @@ class TradeUpRepository:
 
         for plat, (tbl, _) in self._PLATFORM_TABLE_MAP.items():
             rows = self.conn.execute(
-                f"SELECT sku_id, lowest_ask, highest_bid, recent_turnover FROM {tbl}"
+                f"SELECT sku_id, lowest_ask, highest_bid, recent_turnover, quoted_at FROM {tbl}"
             ).fetchall()
             m: dict[str, sqlite3.Row] = {}
             for r in rows:
@@ -924,7 +1028,6 @@ class TradeUpRepository:
         if not target_skus:
             return 0
 
-        now_iso = datetime.now(timezone.utc).isoformat()
         upsert_rows: list[tuple[Any, ...]] = []
 
         for sku_id in target_skus:
@@ -935,11 +1038,15 @@ class TradeUpRepository:
             best_bid_plat: Optional[str] = None
             best_bid_net: Optional[Decimal] = None
             max_turnover = 0
+            source_quoted_at = ""
 
             for plat, (_, fee_rate) in self._PLATFORM_TABLE_MAP.items():
                 r = plat_maps[plat].get(sku_id)
                 if r is None:
                     continue
+                q_ts = str(r["quoted_at"] or "")
+                if q_ts and q_ts > source_quoted_at:
+                    source_quoted_at = q_ts
                 if r["recent_turnover"] is not None and r["recent_turnover"] > max_turnover:
                     max_turnover = int(r["recent_turnover"])
                 if r["lowest_ask"] is not None:
@@ -982,7 +1089,7 @@ class TradeUpRepository:
                     str(best_bid_net) if best_bid_net is not None else None,
                     str(exit_disc) if exit_disc is not None else None,
                     hot_tier,
-                    now_iso,
+                    source_quoted_at or datetime.now(timezone.utc).isoformat(),
                 )
             )
 
@@ -1463,3 +1570,244 @@ class TradeUpRepository:
             (order_id,),
         ).fetchone()
         return dict(r) if r else None
+
+    # ---------- P0/P1: 持久化游标、Firepulse ID 映射、配额账本与真实新鲜度统计 ----------
+
+    def get_sync_state(self, state_key: str, default: Optional[str] = None) -> Optional[str]:
+        r = self.conn.execute(
+            "SELECT state_value FROM sync_state WHERE state_key = ?",
+            (state_key,),
+        ).fetchone()
+        return str(r[0]) if r else default
+
+    def set_sync_state(self, state_key: str, state_value: str) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        with self.conn:
+            self.conn.execute(
+                """
+                INSERT INTO sync_state(state_key, state_value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(state_key) DO UPDATE SET
+                    state_value = excluded.state_value,
+                    updated_at = excluded.updated_at
+                """,
+                (state_key, str(state_value), now),
+            )
+
+    def get_firepulse_id(self, sku_id: str) -> Optional[str]:
+        r = self.conn.execute(
+            "SELECT firepulse_id FROM firepulse_sku_map WHERE sku_id = ?",
+            (sku_id,),
+        ).fetchone()
+        return str(r[0]) if r else None
+
+    def upsert_firepulse_id(self, sku_id: str, firepulse_id: str, market_hash_name: str = "") -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        with self.conn:
+            self.conn.execute(
+                """
+                INSERT INTO firepulse_sku_map(sku_id, firepulse_id, market_hash_name, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(sku_id) DO UPDATE SET
+                    firepulse_id = excluded.firepulse_id,
+                    market_hash_name = excluded.market_hash_name,
+                    updated_at = excluded.updated_at
+                """,
+                (sku_id, str(firepulse_id), market_hash_name, now),
+            )
+
+    def get_api_quota_used(self, provider: str, quota_date: Optional[str] = None) -> int:
+        day = quota_date or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        r = self.conn.execute(
+            "SELECT calls_used FROM api_quota_ledger WHERE provider = ? AND quota_date = ?",
+            (provider, day),
+        ).fetchone()
+        return int(r[0]) if r else 0
+
+    def increment_api_quota(self, provider: str, delta: int = 1, quota_date: Optional[str] = None) -> int:
+        day = quota_date or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        now = datetime.now(timezone.utc).isoformat()
+        with self.conn:
+            self.conn.execute(
+                """
+                INSERT INTO api_quota_ledger(provider, quota_date, calls_used, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(provider, quota_date) DO UPDATE SET
+                    calls_used = api_quota_ledger.calls_used + excluded.calls_used,
+                    updated_at = excluded.updated_at
+                """,
+                (provider, day, int(delta), now),
+            )
+        return self.get_api_quota_used(provider, day)
+
+    def get_quote_freshness_summary(self, stale_hours: int = 24) -> dict[str, Any]:
+        """诚实统计四平台动态表的真实源时间分布（绝不用 MAX(quoted_at) 粉饰过期占比）。"""
+        from datetime import timedelta
+
+        cutoff = (datetime.now(timezone.utc) - timedelta(hours=stale_hours)).isoformat()
+        row = self.conn.execute(
+            """
+            SELECT
+                COUNT(*) AS total,
+                SUM(CASE WHEN quoted_at >= ? THEN 1 ELSE 0 END) AS fresh_cnt,
+                SUM(CASE WHEN quoted_at < ? OR quoted_at IS NULL OR quoted_at = '' THEN 1 ELSE 0 END) AS stale_cnt,
+                MIN(quoted_at) AS oldest_at,
+                MAX(quoted_at) AS newest_at
+            FROM price_quotes_buff
+            """,
+            (cutoff, cutoff),
+        ).fetchone()
+        total = int(row["total"] or 0)
+        fresh = int(row["fresh_cnt"] or 0)
+        stale = int(row["stale_cnt"] or 0)
+        stale_pct = round((stale / total * 100.0), 1) if total > 0 else 100.0
+        fp_cnt = int(
+            self.conn.execute(
+                "SELECT COUNT(*) FROM price_quotes_buff WHERE data_source = 'firepulse_api'"
+            ).fetchone()[0]
+        )
+        return {
+            "stale_hours": stale_hours,
+            "total_buff": total,
+            "fresh_24h": fresh,
+            "stale_24h": stale,
+            "stale_pct": stale_pct,
+            "oldest_quoted_at": row["oldest_at"],
+            "newest_quoted_at": row["newest_at"],
+            "firepulse_verified_skus": fp_cnt,
+            "firepulse_used_today": self.get_api_quota_used("firepulse"),
+            "firepulse_daily_limit": 4800,
+            "sync_cursor_page": int(self.get_sync_state("csqaq_rolling_page", "1") or 1),
+            "last_sync_error": self.get_sync_state("last_sync_error", "") or "",
+            "last_fp_sync_at": self.get_sync_state("last_fp_sync_at", "") or "",
+        }
+
+    def prune_old_price_history(self, keep_per_sku_platform: int = 5) -> int:
+        """安全瘦身 `item_price_quotes` 膨胀历史（按 (sku_id, platform) 仅保留最新 N 条）。"""
+        with self.conn:
+            deleted = self.conn.execute(
+                """
+                DELETE FROM item_price_quotes
+                WHERE quote_id NOT IN (
+                    SELECT quote_id FROM (
+                        SELECT quote_id,
+                               ROW_NUMBER() OVER (
+                                   PARTITION BY sku_id, platform
+                                   ORDER BY quoted_at DESC, quote_id DESC
+                               ) AS rn
+                        FROM item_price_quotes
+                    )
+                    WHERE rn <= ?
+                )
+                """,
+                (max(1, int(keep_per_sku_platform)),),
+            ).rowcount
+        return int(deleted or 0)
+
+    # ---------- M2: 小时级 OHLC 归档读取与 CSQAQ 官方库存监控异动存储 ----------
+
+    def get_hourly_ohlc(
+        self, sku_id: str, platform: Platform, limit: int = 168
+    ) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            """
+            SELECT * FROM quote_hourly_ohlc
+            WHERE sku_id = ? AND platform = ?
+            ORDER BY hour_bucket DESC LIMIT ?
+            """,
+            (sku_id, platform.value, max(1, int(limit))),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def upsert_whale_monitor_tasks(self, rows: list[dict[str, Any]]) -> int:
+        if not rows:
+            return 0
+        now = datetime.now(timezone.utc).isoformat()
+        payload = [
+            (
+                int(r["task_id"]),
+                str(r.get("steam_id") or ""),
+                str(r.get("steam_name") or ""),
+                int(r.get("item_count") or 0),
+                str(r["sum_value"]) if r.get("sum_value") is not None else None,
+                str(r.get("traded_at") or ""),
+                int(r["latest_snapshot_id"]) if r.get("latest_snapshot_id") is not None else None,
+                int(r.get("subs_count") or 0),
+                str(r.get("updated_at") or now),
+            )
+            for r in rows
+        ]
+        with self.conn:
+            self.conn.executemany(
+                """
+                INSERT INTO whale_monitor_tasks(
+                    task_id, steam_id, steam_name, item_count, sum_value,
+                    traded_at, latest_snapshot_id, subs_count, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(task_id) DO UPDATE SET
+                    steam_id = excluded.steam_id,
+                    steam_name = excluded.steam_name,
+                    item_count = excluded.item_count,
+                    sum_value = excluded.sum_value,
+                    traded_at = excluded.traded_at,
+                    latest_snapshot_id = COALESCE(excluded.latest_snapshot_id, whale_monitor_tasks.latest_snapshot_id),
+                    subs_count = excluded.subs_count,
+                    updated_at = excluded.updated_at
+                """,
+                payload,
+            )
+        return len(payload)
+
+    def list_whale_monitor_tasks(self, limit: int = 50) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            """
+            SELECT * FROM whale_monitor_tasks
+            ORDER BY subs_count DESC, item_count DESC, task_id ASC
+            LIMIT ?
+            """,
+            (max(1, int(limit)),),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def upsert_whale_sku_flow_7d(self, rows: list[dict[str, Any]]) -> int:
+        if not rows:
+            return 0
+        now = datetime.now(timezone.utc).isoformat()
+        payload = [
+            (
+                str(r["sku_id"]),
+                int(r.get("cd_recover_7d_qty") or 0),
+                int(r.get("storage_withdraw_7d_qty") or 0),
+                int(r.get("sell_or_store_7d_qty") or 0),
+                int(r.get("inferred_tradeup_burn_7d_qty") or 0),
+                int(r.get("whale_concentrated_holders") or 0),
+                str(r.get("updated_at") or now),
+            )
+            for r in rows
+            if r.get("sku_id")
+        ]
+        if not payload:
+            return 0
+        with self.conn:
+            self.conn.executemany(
+                """
+                INSERT INTO whale_sku_flow_7d(
+                    sku_id, cd_recover_7d_qty, storage_withdraw_7d_qty,
+                    sell_or_store_7d_qty, inferred_tradeup_burn_7d_qty,
+                    whale_concentrated_holders, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(sku_id) DO UPDATE SET
+                    cd_recover_7d_qty = excluded.cd_recover_7d_qty,
+                    storage_withdraw_7d_qty = excluded.storage_withdraw_7d_qty,
+                    sell_or_store_7d_qty = excluded.sell_or_store_7d_qty,
+                    inferred_tradeup_burn_7d_qty = excluded.inferred_tradeup_burn_7d_qty,
+                    whale_concentrated_holders = excluded.whale_concentrated_holders,
+                    updated_at = excluded.updated_at
+                """,
+                payload,
+            )
+        return len(payload)
+
+    def get_whale_sku_flow_map(self) -> dict[str, dict[str, Any]]:
+        rows = self.conn.execute("SELECT * FROM whale_sku_flow_7d").fetchall()
+        return {str(r["sku_id"]): dict(r) for r in rows}

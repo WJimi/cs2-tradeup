@@ -124,8 +124,8 @@
                 <div class="qt-d">左 10/5 格投入槽 · 右按报价降序排列产出与盈亏 · 支持 L1→L2→L3 串联</div>
               </button>
               <button class="quick-tile" data-goto="view-scanner">
-                <div class="qt-t">⚡ 扫描全库正 EV 机会榜</div>
-                <div class="qt-d">一次扫 91 收藏品（≤1/2/3池）并自动标出 [低求购] 流动性陷阱</div>
+                <div class="qt-t">⚡ 扫描全库机会与库存诊断</div>
+                <div class="qt-d">统一 1~4 层阶梯 + ≤2 池保守清算口径，支持 Firepulse 核价并整链送入工作台</div>
               </button>
               <button class="quick-tile" data-goto="view-steam">
                 <div class="qt-t">◎ SteamID 查库存估值</div>
@@ -147,6 +147,16 @@
               <button class="ghost-btn" data-goto="view-inventory">查看库存监控 →</button>
             </div>
             <div class="unlock-days-row" id="home-unlock-row"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <div class="card-title">双源行情健康度（CSQAQ 全库粗筛 × Firepulse 热集四平台校验）</div>
+                <div class="card-desc mono" id="home-fresh-detail">加载中…</div>
+              </div>
+              <button class="primary-btn" id="btn-hk-fp-refresh">↻ Firepulse 实时复核</button>
+            </div>
           </div>
         </section>
 
@@ -173,6 +183,10 @@
                 <label class="row-gap muted" style="font-size:11.5px;white-space:nowrap;gap:4px;cursor:pointer;" title="仅用 BUFF 在售价/求购价计算，与当前唯一支持半自动单件关注的执行端保持一致">
                   <input type="checkbox" id="lad-buff-only" />
                   <span>仅 BUFF 可执行</span>
+                </label>
+                <label class="row-gap muted" style="font-size:11.5px;white-space:nowrap;gap:4px;cursor:pointer;" title="模拟对比用：忽略平台卖出手续费（实际交易 BUFF 2.5% / 其余 2%，请谨慎参考）">
+                  <input type="checkbox" id="lad-zero-fee" />
+                  <span>0% 费率模拟</span>
                 </label>
                 <button class="primary-btn" id="btn-lad-budget-go">推荐决策路径</button>
               </div>
@@ -283,13 +297,13 @@
           </details>
         </section>
 
-        <!-- ==================== 3. 机会榜与全库存诊断（CS2OP 简洁 Screener 风格） ==================== -->
+        <!-- ==================== 3. 机会榜与全库存诊断（与工作台共享统一多层/跨2池保守引擎） ==================== -->
         <section class="view" id="view-scanner">
           <div class="card">
-            <div class="card-head">
-              <div class="row-gap">
-                <span class="card-title">机会扫描器</span>
-                <input id="bs-target-input" class="input-ctl" placeholder="关键词过滤（留空扫全库）" style="min-width:190px;" />
+            <div class="card-head" style="flex-wrap:wrap;gap:8px;">
+              <div class="row-gap" style="flex-wrap:wrap;">
+                <span class="card-title">机会榜与诊断</span>
+                <input id="bs-target-input" class="input-ctl" placeholder="关键词（收藏品/材料/产物）" style="width:175px;" />
                 <select id="bs-target-ext" class="input-ctl">
                   <option value="">自动外观</option>
                   <option value="崭新出厂" class="ext-txt-崭新出厂">崭新出厂</option>
@@ -298,29 +312,44 @@
                   <option value="破损不堪" class="ext-txt-破损不堪">破损不堪</option>
                   <option value="战痕累累" class="ext-txt-战痕累累">战痕累累</option>
                 </select>
-                <select id="bs-max-colls" class="input-ctl">
-                  <option value="1">仅纯系 (1池)</option>
-                  <option value="2" selected>跨池 ≤2 池</option>
-                  <option value="3">跨池 ≤3 池</option>
+                <select id="bs-max-layers" class="input-ctl" title="最多串联汰换层数（每多 1 层增加 7 天冷却）">
+                  <option value="4" selected>≤4 层 (≤28d)</option>
+                  <option value="1">仅 1 层直合</option>
+                  <option value="2">≤2 层阶梯</option>
+                  <option value="3">≤3 层阶梯</option>
                 </select>
-                <label class="muted" style="font-size:11.5px;white-space:nowrap;">预算上限 ¥</label>
-                <input id="bs-budget-max" type="number" min="1" step="50" placeholder="不限" class="input-ctl mono" style="width:92px;" title="只显示总成本 ≤ 该预算的配方（输入即刻筛选）" />
-                <button class="primary-btn" id="btn-run-backward">⚡ 扫描全库机会</button>
+                <select id="bs-max-colls" class="input-ctl" title="默认最多 1 个主盈利池 + 1 个低价垫料池，杜绝 3+ 池高方差彩票">
+                  <option value="2" selected>跨池 ≤2 池</option>
+                  <option value="1">仅纯系 (1池)</option>
+                </select>
+                <label class="muted" style="font-size:11.5px;white-space:nowrap;">预算 ¥</label>
+                <input id="bs-budget-max" type="number" min="1" step="50" value="500" placeholder="500" class="input-ctl mono" style="width:86px;" title="峰值需备现金上限（不拿期望成本冒充预算）" />
+                <select id="bs-sort-by" class="input-ctl">
+                  <option value="score" selected>综合评分</option>
+                  <option value="profit">期望净利</option>
+                  <option value="roi">ROI 收益率</option>
+                  <option value="breakeven">保本概率</option>
+                </select>
+                <label class="row-gap muted" style="font-size:11.5px;white-space:nowrap;gap:4px;cursor:pointer;" title="仅用 BUFF 在售价/求购价计算">
+                  <input type="checkbox" id="bs-buff-only" />
+                  <span>仅 BUFF</span>
+                </label>
+                <button class="primary-btn" id="btn-run-backward">⚡ 扫描机会榜</button>
                 <button class="ghost-btn" id="btn-run-forward">诊断全部库存</button>
+                <button class="ghost-btn" id="btn-scan-fp-top" title="用 Firepulse 四平台实时接口复核榜首方案涉及饰品">↻ 核验榜首</button>
               </div>
-              <span class="mono muted" id="cand-mode-note">点击任意配方行可直接载入「配方工作台」</span>
+              <span class="mono muted" id="cand-mode-note">与工作台同源清算（已拦截外观倒挂 / 价差&gt;36.8% / 低求购虚高单）</span>
             </div>
 
             <div class="table-wrap">
               <table>
                 <thead>
                   <tr>
-                    <th>配方版本</th>
-                    <th>来源 / 策略（含流动性预警）</th>
+                    <th>层级 / 状态</th>
+                    <th>策略路径与决策依据</th>
                     <th>品质跃迁</th>
-                    <th>配比</th>
-                    <th class="r">总成本</th>
-                    <th class="r">倍率</th>
+                    <th class="r">峰值备金</th>
+                    <th class="r">期望净利</th>
                     <th class="r">保本率</th>
                     <th class="r">ROI</th>
                     <th class="r">操作</th>
@@ -333,7 +362,7 @@
 
           <div class="card" id="inv-diag-panel" style="display:none;">
             <div class="card-head">
-              <div><div class="card-title">全库存批量诊断结果</div><div class="card-desc mono" id="inv-diag-sub"></div></div>
+              <div><div class="card-title">全库存三态诊断（优先入炉 / 持有潜伏 / 建议直卖）</div><div class="card-desc mono" id="inv-diag-sub"></div></div>
               <button class="ghost-btn sm" id="btn-close-inv-diag">收起</button>
             </div>
             <div class="table-wrap">
@@ -347,7 +376,7 @@
                     <th class="r">入炉替代值</th>
                     <th class="r">差值</th>
                     <th>建议</th>
-                    <th>最优路径</th>
+                    <th>最优消耗方案与操作</th>
                   </tr>
                 </thead>
                 <tbody id="inv-diag-tbody"></tbody>

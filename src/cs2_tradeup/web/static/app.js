@@ -137,6 +137,7 @@ function switchView(viewId) {
   if (viewId === "view-inventory") loadInventory();
   if (viewId === "view-orders") loadOrders();
   if (viewId === "view-workbench") renderWorkbench();
+  if (viewId === "view-scanner" && !state.candidates.length) triggerBackwardScan(true);
 }
 document.querySelectorAll(".nav-item").forEach((b) => b.addEventListener("click", () => switchView(b.dataset.view)));
 document.addEventListener("click", (e) => {
@@ -209,7 +210,31 @@ async function loadHomeOverview() {
     $("sb-quote-cov").textContent = `B:${pc.BUFF || 0} · U:${pc.UU || 0} · C5:${pc.C5 || 0} · E:${pc.ECO || 0}`;
 
     $("hk-cov-val").textContent = `${c.priced_skus || 0} / ${c.skus || 15279}`;
-    $("hk-cov-sub").textContent = `BUFF ${pc.BUFF || 0} · UU ${pc.UU || 0} · C5 ${pc.C5 || 0} · ECO ${pc.ECO || 0}`;
+    const covSubEl = $("hk-cov-sub");
+    const fr = d.freshness || null;
+    let freshHtml = "";
+    if (fr) {
+      const staleCls = fr.stale_pct > 20 ? "c-bad" : "c-ok";
+      freshHtml = ` · <span class="${staleCls}">24h内 ${fr.fresh_24h} / 过期 ${fr.stale_pct}%</span>`;
+      if ($("live-clock")) {
+        $("live-clock").title = `24h内 ${fr.fresh_24h} 款 · 过期 ${fr.stale_24h} 款 (${fr.stale_pct}%) · 游标 P${fr.sync_cursor_page}/35`;
+      }
+      if ($("home-fresh-detail")) {
+        const errTxt = fr.last_sync_error ? ` · 上次报错: ${fr.last_sync_error}` : "";
+        $("home-fresh-detail").textContent =
+          `24h内新鲜 ${fr.fresh_24h} 款 · 过期 ${fr.stale_24h} 款 (${fr.stale_pct}%) · 滚动游标 P${fr.sync_cursor_page}/35 · Firepulse 已验 ${fr.firepulse_verified_skus} 款 · 今日配额 ${fr.firepulse_used_today}/${fr.firepulse_daily_limit}${errTxt}`;
+      }
+    } else if (d.quotes_newest_at) {
+      const qMs = Date.parse(d.quotes_newest_at);
+      if (!Number.isNaN(qMs)) {
+        const ageH = Math.max(0, (Date.now() - qMs) / 3600000);
+        const ageTxt = ageH >= 24 ? `报价更新于 ${Math.floor(ageH / 24)} 天前` : `报价更新于 ${Math.max(1, Math.floor(ageH))} 小时前`;
+        const staleCls = ageH > 24 ? "c-bad" : "muted";
+        freshHtml = ` · <span class="${staleCls}">${ageTxt}</span>`;
+        if ($("live-clock")) $("live-clock").title = ageTxt;
+      }
+    }
+    covSubEl.innerHTML = `BUFF ${pc.BUFF || 0} · UU ${pc.UU || 0} · C5 ${pc.C5 || 0} · ECO ${pc.ECO || 0}${freshHtml}`;
     $("hk-inv-val").textContent = `¥${inv.est_value || "0.00"}`;
     $("hk-inv-sub").textContent = `共 ${inv.total || 0} 件 · 可交易 ${inv.eligible || 0} · 保护期 ${inv.cooldown || 0}`;
     $("hk-ord-val").textContent = `${d.orders_count || 0} 单`;
@@ -225,6 +250,31 @@ async function loadHomeOverview() {
     }
     renderUnlockCalendarInto("home-unlock-row", "home-unlock-sub");
   } catch (_) {}
+}
+
+if ($("btn-hk-fp-refresh")) {
+  $("btn-hk-fp-refresh").addEventListener("click", async () => {
+    const btn = $("btn-hk-fp-refresh");
+    btn.disabled = true;
+    const prev = btn.textContent;
+    btn.textContent = "↻ 复核中…";
+    toast("正在通过 Firepulse 四平台实时复核最旧 10 款饰品…", 15000);
+    try {
+      const res = await postJson("/api/quotes/refresh-firepulse", { max_items: 10 });
+      if (res.ok) {
+        const divN = (res.divergences || []).length;
+        toast(`✔ Firepulse 刷新 ${res.skus_refreshed} 款 / ${res.quotes_saved} 条四平台报价${divN ? `（发现 ${divN} 款偏差≥5%）` : ""}`);
+      } else {
+        toast(res.error || "Firepulse 复核失败");
+      }
+      loadHomeOverview();
+    } catch (err) {
+      toast(err.message);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = prev;
+    }
+  });
 }
 
 $("btn-refresh-sentiment").addEventListener("click", async () => {
@@ -549,14 +599,15 @@ function renderBudgetChains(data) {
     <div class="lad-head-row">
       <div class="lad-verdict">
         <span class="lad-pill buy">预算 ¥${esc(data.budget_cny)}</span>
-        <span>已筛选 ${esc(data.total_candidates_checked)} 条方案（含 ${esc(data.multi_layer_count)} 条多层阶梯链），推荐 Top ${chains.length}：</span>
+        ${data.fee_mode === "zero" ? `<span class="lad-pill warn">0%费率模拟</span>` : ""}
+        <span>已筛选 ${esc(data.total_candidates_checked)} 条方案（含 ${esc(data.multi_layer_count)} 条多层阶梯、${esc(data.cross_pool_count || 0)} 条跨2池），推荐 Top ${chains.length}：</span>
       </div>
     </div>
     <div class="bud-chain-list">
       ${chains.map((ch, idx) => {
         const pNum = parseFloat(ch.expected_profit || "0");
-        const tagCls = ch.decision_tag === "可考虑执行" ? "ok" : ch.decision_tag === "谨慎小仓" ? "warn" : "pass";
-        const pathCls = ch.chain_depth >= 2 ? "buy" : "pass";
+        const tagCls = ch.decision_tag === "可考虑执行" ? "ok" : (ch.decision_tag === "谨慎小仓" || ch.decision_tag === "待刷新复核") ? "warn" : "pass";
+        const pathCls = ch.chain_depth >= 2 ? "buy" : (String(ch.chain_id || "").startsWith("X2|") ? "buy" : "pass");
         return `<div class="bud-chain-row">
           <div class="bud-chain-main">
             <div class="bud-chain-title">
@@ -569,10 +620,42 @@ function renderBudgetChains(data) {
             </div>
             <div class="bud-chain-sub">${esc(ch.summary_reason)}</div>
           </div>
-          <button class="primary-btn sm btn-load-chain" data-cidx="${idx}">载入整条链 →</button>
+          <div class="row-gap" style="gap:6px;flex-shrink:0;">
+            <button class="ghost-btn sm btn-fp-verify-chain" data-cidx="${idx}" title="通过 Firepulse 实时拉取本链全部材料与产物的四平台报价">↻ 实时核价</button>
+            <button class="primary-btn sm btn-load-chain" data-cidx="${idx}">载入整条链 →</button>
+          </div>
         </div>`;
       }).join("")}
     </div>`;
+  box.querySelectorAll(".btn-fp-verify-chain").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const ch = chains[Number(btn.dataset.cidx)];
+      if (!ch) return;
+      const skuSet = new Set();
+      (ch.stages || []).forEach((st) => {
+        (st.slots || []).forEach((sl) => { if (sl.sku_id) skuSet.add(sl.sku_id); });
+        (st.outcomes || []).forEach((o) => { if (o.sku_id) skuSet.add(o.sku_id); });
+      });
+      const skus = Array.from(skuSet).slice(0, 15);
+      if (!skus.length) { toast("本链暂无可核验 SKU"); return; }
+      btn.disabled = true;
+      btn.textContent = "核价中…";
+      toast(`正在用 Firepulse 四平台实时复核本链 ${skus.length} 款饰品…`, 18000);
+      try {
+        const r = await postJson("/api/quotes/refresh-firepulse", { sku_ids: skus, max_items: 15 });
+        if (r.ok) {
+          const divN = (r.divergences || []).length;
+          toast(`✔ 已刷新 ${r.skus_refreshed} 款 / ${r.quotes_saved} 条报价${divN ? ` · ${divN} 款偏差≥5%，正在重算…` : "，正在重算…"}`);
+          if ($("btn-lad-budget-go")) $("btn-lad-budget-go").click();
+        } else {
+          toast(r.error || "核价失败");
+        }
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "↻ 实时核价";
+      }
+    });
+  });
   box.querySelectorAll(".btn-load-chain").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const ch = chains[Number(btn.dataset.cidx)];
@@ -619,6 +702,7 @@ if ($("btn-lad-budget-go")) {
         max_results: 5,
         include_inventory: true,
         buff_only: !!$("lad-buff-only")?.checked,
+        fee_mode: $("lad-zero-fee")?.checked ? "zero" : "real",
       });
       if (!res.ok) { toast(res.error || "未找到预算内可行方案"); return; }
       renderBudgetChains(res);
@@ -648,6 +732,8 @@ async function evaluateActiveStage() {
         platform: x.platform,
         is_owned: x.is_owned,
       })),
+      budget_cny: Number($("lad-budget-input")?.value) || null,
+      buff_only: !!$("lad-buff-only")?.checked,
     });
     if (!res.ok) {
       toast(res.error || "配方校验未通过");
@@ -1120,25 +1206,64 @@ $("btn-wb-adopt").addEventListener("click", async () => {
   } catch (err) { toast(err.message); }
 });
 
-// ==================== 3. 机会榜与全库存诊断 ====================
-async function runScan(payload) {
-  toast(payload.direction === "batch_forward" ? "正在诊断全部个人库存..." : "正在扫描全库 91 收藏品机会...");
+// ==================== 3. 机会榜与全库存诊断（与工作台共享统一多层/跨2池引擎） ====================
+let lastInvDiagnostics = [];
+
+function buildScannerPayload(direction = "batch_backward") {
+  const maxC = Number($("bs-max-colls")?.value || 2);
+  const maxL = Number($("bs-max-layers")?.value || 4);
+  const bRaw = ($("bs-budget-max")?.value || "").trim();
+  const buffOnly = !!$("bs-buff-only")?.checked;
+  const sortBy = $("bs-sort-by")?.value || "score";
+  const feeMode = $("lad-zero-fee")?.checked ? "zero" : "real";
+  return {
+    direction,
+    target_query: ($("bs-target-input")?.value || "").trim(),
+    target_exterior: $("bs-target-ext")?.value || "",
+    include_cross_collection: maxC >= 2,
+    max_collections: maxC,
+    max_layers: maxL,
+    buff_only: buffOnly,
+    fee_mode: feeMode,
+    sort_by: sortBy,
+    budget_max: bRaw && Number(bRaw) > 0 ? Number(bRaw) : null,
+    top_k: 25,
+  };
+}
+
+async function runScan(payload, silent = false) {
+  if (!silent) {
+    toast(payload.direction === "batch_forward" ? "正在三态诊断全部个人库存…" : "正在按统一清算口径扫描 1~4 层机会…");
+  }
   try {
     const res = await postJson("/api/planner/search", payload);
-    if (!res.ok) { toast(res.error || "扫描失败"); return; }
+    if (!res.ok) {
+      if (!silent) toast(res.error || "扫描失败");
+      return;
+    }
     state.candidates = res.candidates || [];
     $("sb-cnt-cand").textContent = state.candidates.length || "";
-    $("cand-mode-note").textContent = res.label || "";
+    if ($("cand-mode-note")) $("cand-mode-note").textContent = res.label || "";
     renderCandidatesTable();
-    if (payload.direction === "batch_forward") renderInvDiagnostics(res.asset_diagnostics || [], res.label);
-    toast(`✔ ${res.label}`);
-  } catch (err) { toast(err.message); }
+    if (payload.direction === "batch_forward") {
+      lastInvDiagnostics = res.asset_diagnostics || [];
+      renderInvDiagnostics(lastInvDiagnostics, res.label);
+    }
+    if (!silent) toast(`✔ ${res.label}`);
+  } catch (err) {
+    if (!silent) toast(err.message);
+  }
+}
+
+function triggerBackwardScan(silent = false) {
+  return runScan(buildScannerPayload("batch_backward"), silent);
 }
 
 function renderCandidatesTable() {
   const tb = $("cand-tbody");
+  if (!tb) return;
   if (!state.candidates.length) {
-    tb.innerHTML = `<tr><td colspan="9" class="empty-cell">暂无结果，点击「扫描全库机会」或「诊断全部库存」</td></tr>`;
+    tb.innerHTML = `<tr><td colspan="8" class="empty-cell">暂无匹配方案，可适当调高预算上限或切换筛选条件后点击「⚡ 扫描机会榜」</td></tr>`;
     return;
   }
   const budgetMaxRaw = ($("bs-budget-max")?.value || "").trim();
@@ -1147,31 +1272,51 @@ function renderCandidatesTable() {
     .map((c, idx) => ({ c, idx }))
     .filter(({ c }) => {
       if (budgetMax === null || !Number.isFinite(budgetMax) || budgetMax <= 0) return true;
-      const costNum = parseFloat(String(c.cost || "").replace(/[^\d.]/g, ""));
-      return Number.isFinite(costNum) && costNum <= budgetMax;
+      const peakNum = parseFloat(String(c.peak_cash || c.cost || "").replace(/[^\d.]/g, ""));
+      return !Number.isFinite(peakNum) || peakNum <= budgetMax;
     });
   if (!rowsWithIdx.length) {
-    tb.innerHTML = `<tr><td colspan="9" class="empty-cell">当前预算上限 ¥${esc(budgetMaxRaw)} 下无匹配配方，请调高预算</td></tr>`;
+    tb.innerHTML = `<tr><td colspan="8" class="empty-cell">当前预算上限 ¥${esc(budgetMaxRaw)} 下无匹配方案，请点击「⚡ 扫描机会榜」重新规划</td></tr>`;
     return;
   }
   tb.innerHTML = rowsWithIdx.map(({ c, idx }) => {
+    const profNum = parseFloat(String(c.expected_profit || "0"));
+    const profCls = profNum >= 0 ? "c-ok" : "c-bad";
     const roiNum = c.roi ? parseFloat(c.roi) : null;
     const roiCls = roiNum === null ? "muted" : roiNum >= 0 ? "c-ok" : "c-bad";
-    const liqTag = c.liq_flag === "低求购" ? `<span class="tag-liq-bad">低求购</span>` : c.liq_flag === "高流动" ? `<span class="tag-liq-ok">高流动</span>` : "";
-    const jumpTxt = c.layer_title || c.rarity || "";
-    const jumpHtml = c.from_rarity && c.to_rarity
-      ? `<span class="${rarCls(c.from_rarity)}">${esc(c.from_rarity)}</span> → <span class="${rarCls(c.to_rarity)}">${esc(c.to_rarity)}</span>`
-      : esc(jumpTxt);
+    const dTag = c.decision_tag || "可考虑执行";
+    const tagCls = dTag === "可考虑执行" || dTag === "优先入炉" ? "ok" : (dTag === "谨慎小仓" || dTag === "待刷新复核") ? "warn" : "pass";
+    const pathCls = (c.chain_depth >= 2 || String(c.chain_id || "").startsWith("X2|")) ? "buy" : "pass";
+    const liqTag = c.liq_flag === "低求购" ? `<span class="tag-liq-bad">低求购</span>` : "";
+    const hops = Array.isArray(c.rar_hops) && c.rar_hops.length >= 2
+      ? c.rar_hops.map((r) => `<span class="${rarCls(r)}">${esc(r)}</span>`).join(" → ")
+      : (c.from_rarity && c.to_rarity
+          ? `<span class="${rarCls(c.from_rarity)}">${esc(c.from_rarity)}</span> → <span class="${rarCls(c.to_rarity)}">${esc(c.to_rarity)}</span>`
+          : esc(c.layer_title || "—"));
+    const peakStr = c.peak_cash || c.cost;
+    const cdDays = c.cooldown_days || 7;
     return `<tr data-cidx="${idx}">
-      <td class="mono">${esc(c.recipe_ts || c.recipe_version_id)}</td>
-      <td>${esc(c.recipe_tag || "")}${liqTag}</td>
-      <td>${jumpHtml}</td>
-      <td class="mono">${esc(c.pairing)}</td>
-      <td class="r mono">${c.cost ? "¥" + esc(c.cost) : "—"}</td>
-      <td class="r mono">${esc(c.multiple || "—")}</td>
+      <td style="white-space:nowrap;">
+        <span class="lad-pill ${pathCls}">${esc(c.path_badge || "1 层直合")}</span>
+        <div style="margin-top:4px;"><span class="lad-pill ${tagCls}">${esc(dTag)}</span></div>
+      </td>
+      <td class="td-wrap">
+        <div><strong>${esc(c.recipe_tag || "")}</strong>${liqTag}</div>
+        ${c.summary_reason ? `<div class="muted" style="font-size:11px;margin-top:2px;">${esc(c.summary_reason)}</div>` : ""}
+      </td>
+      <td style="white-space:nowrap;">${hops}</td>
+      <td class="r mono">
+        <div>${peakStr ? "¥" + esc(peakStr) : "—"}</div>
+        <div class="muted" style="font-size:10.5px;">${cdDays}d 冷却</div>
+      </td>
+      <td class="r mono ${profCls}"><strong>${fmtSignedYen(c.expected_profit)}</strong></td>
       <td class="r mono">${esc(c.breakeven || "—")}</td>
       <td class="r mono ${roiCls}">${esc(c.roi || "—")}</td>
-      <td class="r"><button class="ghost-btn sm btn-load-wb" data-cidx="${idx}">载入工作台</button> <button class="primary-btn sm btn-adopt-c" data-rvid="${esc(c.recipe_version_id)}">采纳</button></td>
+      <td class="r" style="white-space:nowrap;">
+        <button class="ghost-btn sm btn-scan-fp-row" data-cidx="${idx}" title="用 Firepulse 实时拉取本方案全部材料与产物四平台报价">↻ 核价</button>
+        <button class="primary-btn sm btn-load-wb" data-cidx="${idx}">送入工作台 →</button>
+        <button class="ghost-btn sm btn-adopt-c" data-rvid="${esc(c.recipe_version_id)}">采纳</button>
+      </td>
     </tr>`;
   }).join("");
 
@@ -1182,17 +1327,81 @@ function renderCandidatesTable() {
   tb.querySelectorAll("tr[data-cidx]").forEach((tr) => tr.addEventListener("click", () => {
     loadCandidateIntoWorkbench(state.candidates[Number(tr.dataset.cidx)]);
   }));
+  tb.querySelectorAll(".btn-scan-fp-row").forEach((b) => b.addEventListener("click", async (e) => {
+    e.stopPropagation();
+    const cand = state.candidates[Number(b.dataset.cidx)];
+    const skus = (cand?.sku_ids || []).slice(0, 15);
+    if (!skus.length) { toast("本方案暂无可核验 SKU"); return; }
+    b.disabled = true;
+    b.textContent = "核价中…";
+    toast(`正在通过 Firepulse 四平台实时复核本方案 ${skus.length} 款饰品…`, 15000);
+    try {
+      const r = await postJson("/api/quotes/refresh-firepulse", { sku_ids: skus, max_items: 15 });
+      if (r.ok) {
+        const divN = (r.divergences || []).length;
+        toast(`✔ 已刷新 ${r.skus_refreshed} 款 / ${r.quotes_saved} 条报价${divN ? `（${divN} 款偏差≥5%）` : ""}，正在重算榜单…`);
+        await triggerBackwardScan(true);
+        loadHomeOverview();
+      } else {
+        toast(r.error || "核价失败");
+      }
+    } finally {
+      b.disabled = false;
+      b.textContent = "↻ 核价";
+    }
+  }));
   tb.querySelectorAll(".btn-adopt-c").forEach((b) => b.addEventListener("click", async (e) => {
     e.stopPropagation();
     const res = await postJson("/api/orders/adopt", { recipe_version_id: b.dataset.rvid });
-    toast(`✔ 已采纳 (${res.order_id})`);
+    toast(`✔ 已采纳起点配方 (${res.order_id})`);
     loadHomeOverview();
   }));
+}
+
+async function loadStagesBundleIntoWorkbench(stages, title, peakCashStr = "") {
+  if (!Array.isArray(stages) || !stages.length) return;
+  const peakNum = parseFloat(String(peakCashStr || "0").replace(/[^\d.]/g, ""));
+  if (Number.isFinite(peakNum) && peakNum > 0 && $("lad-budget-input")) {
+    const curB = parseFloat($("lad-budget-input").value || "0");
+    if (!curB || peakNum > curB) $("lad-budget-input").value = Math.ceil(peakNum);
+  }
+  state.stages = stages.map((st, sIdx) => ({
+    label: st.label || `L${sIdx + 1}`,
+    slots: (st.slots || []).map((sl) => ({
+      dict_key: sl.dict_key,
+      name: sl.name,
+      rarity: sl.rarity,
+      collection: sl.collection,
+      wear: sl.wear,
+      unit_cost: sl.unit_cost,
+      platform: sl.platform,
+      is_owned: !!sl.is_owned,
+      is_carried: !!sl.is_carried,
+    })),
+    evalData: null,
+  }));
+  state.checkedSlotIdxs.clear();
+  state.lockedTarget = null;
+  state.ceilingsByLayer = [];
+  const pill = $("lad-lock-pill");
+  if (pill) pill.style.display = "none";
+  switchView("view-workbench");
+  for (let sIdx = 0; sIdx < state.stages.length; sIdx++) {
+    state.activeStageIdx = sIdx;
+    await evaluateActiveStage();
+  }
+  state.activeStageIdx = state.stages.length - 1;
+  renderWorkbench();
+  toast(`✔ 已送入配方工作台：「${title}」（${state.stages.length} 层路径）`);
 }
 
 async function loadCandidateIntoWorkbench(cand) {
   if (!cand) return;
   state.selRecipeVersionId = cand.recipe_version_id || "";
+  if (Array.isArray(cand.stages) && cand.stages.length) {
+    await loadStagesBundleIntoWorkbench(cand.stages, cand.recipe_tag || cand.layer_title || "所选方案", cand.peak_cash || cand.cost);
+    return;
+  }
   const slots = [];
   for (const m of cand.materials || []) {
     const dk = m.dict_key || (m.sku_id ? m.sku_id.split("|").slice(0, 3).join("|") : "");
@@ -1213,30 +1422,75 @@ async function loadCandidateIntoWorkbench(cand) {
 function renderInvDiagnostics(rows, label) {
   $("inv-diag-panel").style.display = "block";
   $("inv-diag-sub").textContent = label || "";
-  $("inv-diag-tbody").innerHTML = rows.map((x) => {
-    const exN = extractExteriorFromName(x.name);
-    const baseN = String(x.name || "").split("(")[0].trim();
-    return `<tr data-rvid="${esc(x.recipe_version_id || "")}">
-    <td>${esc(baseN)} ${exN ? `<span class="${extCls(exN)}" style="font-size:11px;">(${esc(exN)})</span>` : ""}</td><td class="${rarCls(x.rarity)}">${esc(x.rarity)}</td>
-    <td class="r mono">${esc(String(x.wear).slice(0, 10))}</td>
-    <td class="r mono">${x.direct_sell_net ? "¥" + esc(x.direct_sell_net) : "—"}</td>
-    <td class="r mono">${x.craft_sub_value ? "¥" + esc(x.craft_sub_value) : "—"}</td>
-    <td class="r mono ${String(x.value_delta || "").startsWith("+") ? "c-ok" : "c-bad"}">${x.value_delta ? "¥" + esc(x.value_delta) : "—"}</td>
-    <td class="${x.action === "CRAFT" ? "c-ok" : "c-warn"}"><strong>${esc(x.action_zh)}</strong></td>
-    <td class="muted">${esc(x.best_tag)}</td>
-  </tr>`;
-  }).join("");
+  $("inv-diag-tbody").innerHTML = rows.length
+    ? rows.map((x, dIdx) => {
+        const exN = extractExteriorFromName(x.name);
+        const baseN = String(x.name || "").split("(")[0].trim();
+        const actCls = x.action === "CRAFT" ? "c-ok" : x.action === "HOLD" ? "c-accent" : "c-warn";
+        const canLoad = Array.isArray(x.stages) && x.stages.length > 0;
+        return `<tr data-didx="${dIdx}">
+          <td>${esc(baseN)} ${exN ? `<span class="${extCls(exN)}" style="font-size:11px;">(${esc(exN)})</span>` : ""}</td>
+          <td class="${rarCls(x.rarity)}">${esc(x.rarity)}</td>
+          <td class="r mono">${esc(String(x.wear).slice(0, 10))}</td>
+          <td class="r mono">${x.direct_sell_net ? "¥" + esc(x.direct_sell_net) : "—"}</td>
+          <td class="r mono">${x.craft_sub_value ? "¥" + esc(x.craft_sub_value) : "—"}</td>
+          <td class="r mono ${String(x.value_delta || "").startsWith("+") ? "c-ok" : "c-bad"}">${x.value_delta ? fmtSignedYen(x.value_delta) : "—"}</td>
+          <td class="${actCls}"><strong>${esc(x.action_zh)}</strong></td>
+          <td class="td-wrap">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">
+              <span class="muted">${esc(x.best_tag)}</span>
+              ${canLoad ? `<button class="ghost-btn sm btn-diag-to-wb" data-didx="${dIdx}">送入工作台 →</button>` : ""}
+            </div>
+          </td>
+        </tr>`;
+      }).join("")
+    : `<tr><td colspan="8" class="empty-cell">当前暂无已解锁可汰换库存单件</td></tr>`;
+
+  $("inv-diag-tbody").querySelectorAll(".btn-diag-to-wb").forEach((b) => b.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const item = rows[Number(b.dataset.didx)];
+    if (item && item.stages && item.stages.length) {
+      loadStagesBundleIntoWorkbench(item.stages, `${item.name} · 库存消耗`, item.topup_cash || "");
+    }
+  }));
 }
 $("btn-close-inv-diag").addEventListener("click", () => ($("inv-diag-panel").style.display = "none"));
 if ($("bs-budget-max")) {
-  $("bs-budget-max").addEventListener("input", () => renderCandidatesTable());
+  $("bs-budget-max").addEventListener("change", () => triggerBackwardScan(false));
 }
-$("btn-run-backward").addEventListener("click", () => {
-  const maxC = Number($("bs-max-colls").value || 2);
-  const hasBudget = !!($("bs-budget-max")?.value || "").trim();
-  runScan({ direction: "batch_backward", target_query: $("bs-target-input").value.trim(), target_exterior: $("bs-target-ext").value, include_cross_collection: maxC > 1, max_collections: maxC, top_k: hasBudget ? 80 : 25 });
-});
-$("btn-run-forward").addEventListener("click", () => runScan({ direction: "batch_forward", include_cross_collection: true, top_k: 25 }));
+if ($("bs-max-layers")) $("bs-max-layers").addEventListener("change", () => triggerBackwardScan(false));
+if ($("bs-max-colls")) $("bs-max-colls").addEventListener("change", () => triggerBackwardScan(false));
+if ($("bs-sort-by")) $("bs-sort-by").addEventListener("change", () => triggerBackwardScan(false));
+if ($("bs-buff-only")) $("bs-buff-only").addEventListener("change", () => triggerBackwardScan(false));
+$("btn-run-backward").addEventListener("click", () => triggerBackwardScan(false));
+$("btn-run-forward").addEventListener("click", () => runScan(buildScannerPayload("batch_forward"), false));
+if ($("btn-scan-fp-top")) {
+  $("btn-scan-fp-top").addEventListener("click", async () => {
+    const btn = $("btn-scan-fp-top");
+    const skuSet = new Set();
+    state.candidates.slice(0, 3).forEach((c) => (c.sku_ids || []).forEach((s) => skuSet.add(s)));
+    const skus = Array.from(skuSet).slice(0, 15);
+    if (!skus.length) { toast("请先扫描机会榜"); return; }
+    btn.disabled = true;
+    const prev = btn.textContent;
+    btn.textContent = "↻ 核验中…";
+    toast(`正在通过 Firepulse 四平台实时复核榜首 ${skus.length} 款饰品…`, 18000);
+    try {
+      const r = await postJson("/api/quotes/refresh-firepulse", { sku_ids: skus, max_items: 15 });
+      if (r.ok) {
+        const divN = (r.divergences || []).length;
+        toast(`✔ 已复核 ${r.skus_refreshed} 款${divN ? `（${divN} 款偏差≥5%）` : ""}，正在刷新机会榜…`);
+        await triggerBackwardScan(true);
+        loadHomeOverview();
+      } else {
+        toast(r.error || "核验失败");
+      }
+    } finally {
+      btn.disabled = false;
+      btn.textContent = prev;
+    }
+  });
+}
 
 // ==================== 4. SteamID 查库存（蒸馏自 CS2OP /inventory St4ck 卡片网格） ====================
 function renderRecentSteamBar() {
@@ -1712,4 +1966,5 @@ $("btn-exec-mark-sold").addEventListener("click", () => {
   await initCollections();
   await loadHomeOverview();
   renderWorkbench();
+  triggerBackwardScan(true);
 })();

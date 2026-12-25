@@ -478,3 +478,70 @@ CREATE TABLE IF NOT EXISTS hot_listing_depth_cache (
 
 CREATE INDEX IF NOT EXISTS idx_hot_depth_sku_exp
     ON hot_listing_depth_cache(sku_id, platform, expires_at);
+
+-- 后台同步游标与健康状态表（持久化，服务重启不重置）
+CREATE TABLE IF NOT EXISTS sync_state (
+    state_key TEXT PRIMARY KEY,
+    state_value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+-- Firepulse 饰品 ID 缓存映射表（避免重复消耗 /v1/wiki/skin_search 配额）
+CREATE TABLE IF NOT EXISTS firepulse_sku_map (
+    sku_id TEXT PRIMARY KEY,
+    firepulse_id TEXT NOT NULL,
+    market_hash_name TEXT DEFAULT '',
+    updated_at TEXT NOT NULL
+);
+
+-- 外部 API 每日调用配额账本（保护 Firepulse 5,000 次/天硬限额）
+CREATE TABLE IF NOT EXISTS api_quota_ledger (
+    provider TEXT NOT NULL,
+    quota_date TEXT NOT NULL,
+    calls_used INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (provider, quota_date)
+);
+
+-- M2 时序压缩归档表：按小时聚合四平台报价高低收与挂单/求购深度（替代无界全量追加膨胀）
+CREATE TABLE IF NOT EXISTS quote_hourly_ohlc (
+    sku_id TEXT NOT NULL,
+    platform TEXT NOT NULL,
+    hour_bucket TEXT NOT NULL,         -- YYYY-MM-DDTHH:00:00Z
+    open_ask TEXT,
+    min_ask TEXT,
+    max_ask TEXT,
+    close_ask TEXT,
+    close_bid TEXT,
+    on_sale_count INTEGER,
+    buy_order_count INTEGER,
+    sample_count INTEGER NOT NULL DEFAULT 1,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (sku_id, platform, hour_bucket)
+);
+
+CREATE INDEX IF NOT EXISTS idx_hourly_ohlc_sku_time
+    ON quote_hourly_ohlc(sku_id, platform, hour_bucket DESC);
+
+-- CSQAQ 官方 OpenAPI 库存监控任务与 7 天三态异动聚合表（支撑 HOLD 潜伏因子可证伪校准）
+CREATE TABLE IF NOT EXISTS whale_monitor_tasks (
+    task_id INTEGER PRIMARY KEY,
+    steam_id TEXT NOT NULL,
+    steam_name TEXT NOT NULL DEFAULT '',
+    item_count INTEGER NOT NULL DEFAULT 0,
+    sum_value TEXT,
+    traded_at TEXT,
+    latest_snapshot_id INTEGER,
+    subs_count INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS whale_sku_flow_7d (
+    sku_id TEXT PRIMARY KEY,
+    cd_recover_7d_qty INTEGER NOT NULL DEFAULT 0,
+    storage_withdraw_7d_qty INTEGER NOT NULL DEFAULT 0,
+    sell_or_store_7d_qty INTEGER NOT NULL DEFAULT 0,
+    inferred_tradeup_burn_7d_qty INTEGER NOT NULL DEFAULT 0,
+    whale_concentrated_holders INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+);

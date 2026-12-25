@@ -1365,22 +1365,124 @@ def _run_real_bidirectional_search(
     anchor_wear: Optional[Decimal] = None,
     include_cross_collection: bool = True,
     max_collections: int = 2,
+    max_layers: int = 4,
+    buff_only: bool = False,
+    fee_mode: str = "real",
+    sort_by: str = "score",
     budget_max: Optional[Decimal] = None,
     min_roi_pct: Optional[Decimal] = None,
-    top_k: int = 20,
+    top_k: int = 25,
 ) -> dict[str, Any]:
-    """真正接入双向搜索内核的实盘机会检索（反向涨价目标 / 正向库存或跌价材料 + 跨收藏品混搭）。"""
+    """统一决策内核的机会扫描与库存三态诊断（与配方工作台共享 DecisionContext、0.632价差/外观倒挂/低求购门禁与多层树）。"""
+    from cs2_tradeup.adapters.csqaq_monitor import load_hold_signals_map
     from cs2_tradeup.domain import RARITY_ORDER
-    from cs2_tradeup.valuation.calculator import valuate_contract
-    from cs2_tradeup.valuation.candidate_search import (
-        _pick_representative_wear,
-        load_quotes_map_from_repo,
+    from cs2_tradeup.planner.decision_context import DecisionContext
+    from cs2_tradeup.planner.ladder import (
+        diagnose_inventory_for_workbench,
+        recommend_budget_ladders,
     )
+    from cs2_tradeup.valuation.calculator import valuate_contract
+    from cs2_tradeup.valuation.candidate_search import _pick_representative_wear
 
     now_iso = datetime.now(timezone.utc).isoformat()
-    qmap = load_quotes_map_from_repo(repo, as_of=None)
+    qmap = ctx.get_live_quotes_map(repo)
     inv_results = repo.list_snapshot_inventory(DEMO_SNAPSHOT_ID, ctx.dd, now_iso)
-    eligible_assets = {r.asset.asset_id: r for r in inv_results if r.eligible}
+    claimed = {aid for (_, _, _, aid) in repo.get_active_asset_claims().keys()}
+    eligible_assets = {
+        r.asset.asset_id: r
+        for r in inv_results
+        if r.eligible and r.asset.asset_id not in claimed
+    }
+    avail_inv = [r.asset for r in eligible_assets.values()]
+
+    def _chain_to_scanner_row(ch: dict[str, Any]) -> dict[str, Any]:
+        stages = ch.get("stages") or []
+        st1 = stages[0] if stages else {}
+        slots1: list[MaterialSlot] = []
+        for sl in st1.get("slots") or []:
+            try:
+                w_d = Decimal(str(sl.get("wear") or "0.20"))
+            except Exception:
+                w_d = Decimal("0.20")
+            try:
+                c_d = Decimal(str(sl.get("unit_cost") or "0"))
+            except Exception:
+                c_d = Decimal("0")
+            slots1.append(
+                MaterialSlot(
+                    dict_key=str(sl["dict_key"]),
+                    wear=w_d,
+                    unit_cost=c_d,
+                    is_owned=bool(sl.get("is_owned")),
+                )
+            )
+
+        rvid = _fmt_ts_code(now_iso, uuid.uuid4().hex[:4])
+        fee_r = Decimal("0") if fee_mode == "zero" else Decimal("0.025")
+        if slots1:
+            ev1 = evaluate_tradeup_contract(slots1, ctx.dd)
+            if ev1.valid:
+                val1 = valuate_contract(
+                    ev1, ctx.dd, qmap, Platform.BUFF, fee_r, reference_time=now_iso
+                )
+                with ctx._lock:
+                    ctx.cached_candidates[rvid] = val1
+
+        rar_hops: list[str] = []
+        for idx_s, st_i in enumerate(stages):
+            in_r = str(st_i.get("input_rarity") or "")
+            out_r = str(st_i.get("output_rarity") or "")
+            if idx_s == 0 and in_r:
+                rar_hops.append(in_r)
+            if out_r:
+                rar_hops.append(out_r)
+
+        tot_c_str = str(ch.get("total_cost") or "0.00")
+        exp_pay_str = str(ch.get("expected_payout") or "0.00")
+        try:
+            mult_val = (
+                (Decimal(exp_pay_str) / Decimal(tot_c_str))
+                if Decimal(tot_c_str) > 0
+                else Decimal("0")
+            )
+            mult_str = f"{mult_val:.2f}×"
+        except Exception:
+            mult_str = "—"
+
+        colls_used = [
+            c.strip()
+            for c in str(ch.get("collection") or "").split("+")
+            if c.strip()
+        ]
+        return {
+            "recipe_version_id": rvid,
+            "recipe_ts": rvid,
+            "chain_id": ch.get("chain_id"),
+            "chain_depth": int(ch.get("chain_depth") or 1),
+            "path_badge": ch.get("path_badge") or "1 层直合",
+            "decision_tag": ch.get("decision_tag") or "可考虑执行",
+            "recipe_tag": ch.get("chain_title") or "",
+            "summary_reason": ch.get("summary_reason") or "",
+            "rar_hops": rar_hops,
+            "layer_title": " → ".join(rar_hops) if rar_hops else "",
+            "from_rarity": rar_hops[0] if rar_hops else "",
+            "to_rarity": rar_hops[-1] if len(rar_hops) >= 2 else "",
+            "pairing": ch.get("path_badge") or str(st1.get("contract_size") or 10),
+            "cost": tot_c_str,
+            "peak_cash": str(ch.get("peak_cash") or tot_c_str),
+            "expected_payout": exp_pay_str,
+            "expected_profit": str(ch.get("expected_profit") or "+0.00"),
+            "multiple": mult_str,
+            "breakeven": str(ch.get("breakeven_pct") or "0.0%"),
+            "roi": str(ch.get("roi_pct") or "+0.0%"),
+            "cooldown_days": int(ch.get("cooldown_days") or 7),
+            "liq_flag": "低求购" if ch.get("low_liquidity") else "正常",
+            "is_stale": bool(ch.get("is_stale")),
+            "oldest_quoted_at": ch.get("oldest_quoted_at"),
+            "collections_used": colls_used,
+            "sku_ids": ch.get("sku_ids") or [],
+            "stages": stages,
+        }
 
     def _find_paint_entry(q: str):
         qq = q.strip()
@@ -1442,338 +1544,138 @@ def _run_real_bidirectional_search(
     anchor_collections: list[str] = []
 
     if direction == "batch_backward":
-        max_c = max(1, min(3, int(max_collections if include_cross_collection else 1)))
-        kw = target_query.strip().casefold()
-        cheapest_by_rar_coll: dict[Rarity, dict[str, tuple[Decimal, Platform, Any, Exterior]]] = {}
-        for pe in ctx.dd.painted_by_key.values():
-            if pe.category != Category.NORMAL or not pe.collection or pe.rarity == Rarity.EXTRAORDINARY:
-                continue
-            if pe.collection in ("限定物品", "猎杀者（违禁绝版）"):
-                continue
-            specs, _ = ctx.dd.get_next_tier_outcomes(pe.collection, pe.rarity, pe.category)
-            if not specs:
-                continue
-            best = _best_buy_for_pe(pe, ext_enum)
-            if best is None:
-                continue
-            b_map = cheapest_by_rar_coll.setdefault(pe.rarity, {})
-            prev = b_map.get(pe.collection)
-            if prev is None or best[0] < prev[0]:
-                b_map[pe.collection] = (best[0], best[1], pe, best[3])
-
-        evaluated_count = 0
-        for rar in RARITY_ORDER[:-1]:
-            coll_map = cheapest_by_rar_coll.get(rar, {})
-            if not coll_map:
-                continue
-            need_n = 5 if rar == Rarity.COVERT else 10
-            idx_r = RARITY_ORDER.index(rar)
-            nxt_rar = RARITY_ORDER[idx_r + 1]
-            sorted_colls = sorted(coll_map.items(), key=lambda kv: kv[1][0])
-            top_fillers = sorted_colls[:2]
-
-            for cname, (m_price, _m_plat, m_pe, m_ext) in sorted_colls:
-                if kw and kw not in cname.casefold() and kw not in f"{m_pe.item_type} {m_pe.nickname}".casefold():
-                    out_specs, _ = ctx.dd.get_next_tier_outcomes(cname, rar, Category.NORMAL)
-                    if not any(kw in f"{os_.item_type} {os_.nickname}".casefold() for os_ in out_specs):
-                        continue
-                if budget_max is not None and m_price * Decimal(need_n) > budget_max * Decimal("1.8"):
-                    continue
-
-                m_wear = _pick_representative_wear(m_pe.canonical_min_float, m_pe.canonical_max_float, m_ext)
-                combos: list[tuple[str, list[MaterialSlot], list[str]]] = [
-                    (
-                        f"纯系 · {cname}",
-                        [MaterialSlot(m_pe.dict_key, wear=m_wear, unit_cost=m_price) for _ in range(need_n)],
-                        [cname],
-                    )
-                ]
-                if max_c >= 2:
-                    for f_name, (f_price, _f_plat, f_pe, f_ext) in top_fillers[:1]:
-                        if f_name == cname:
-                            continue
-                        f_wear = _pick_representative_wear(f_pe.canonical_min_float, f_pe.canonical_max_float, f_ext)
-                        for n_m, n_f in (((2, 3), (1, 4)) if need_n == 5 else ((5, 5), (3, 7))):
-                            combos.append(
-                                (
-                                    f"跨2池 {n_m}+{n_f} · {_short_collection_label(cname)} + {_short_collection_label(f_name)}",
-                                    [MaterialSlot(m_pe.dict_key, wear=m_wear, unit_cost=m_price) for _ in range(n_m)]
-                                    + [MaterialSlot(f_pe.dict_key, wear=f_wear, unit_cost=f_price) for _ in range(n_f)],
-                                    [cname, f_name],
-                                )
-                            )
-                if max_c >= 3 and len(top_fillers) >= 2:
-                    f1_name, (f1_p, _, f1_pe, f1_ext) = top_fillers[0]
-                    f2_name, (f2_p, _, f2_pe, f2_ext) = top_fillers[1]
-                    if len({cname, f1_name, f2_name}) == 3:
-                        f1_w = _pick_representative_wear(f1_pe.canonical_min_float, f1_pe.canonical_max_float, f1_ext)
-                        f2_w = _pick_representative_wear(f2_pe.canonical_min_float, f2_pe.canonical_max_float, f2_ext)
-                        if need_n == 10:
-                            slots3 = (
-                                [MaterialSlot(m_pe.dict_key, wear=m_wear, unit_cost=m_price) for _ in range(4)]
-                                + [MaterialSlot(f1_pe.dict_key, wear=f1_w, unit_cost=f1_p) for _ in range(3)]
-                                + [MaterialSlot(f2_pe.dict_key, wear=f2_w, unit_cost=f2_p) for _ in range(3)]
-                            )
-                        else:
-                            slots3 = (
-                                [MaterialSlot(m_pe.dict_key, wear=m_wear, unit_cost=m_price) for _ in range(2)]
-                                + [MaterialSlot(f1_pe.dict_key, wear=f1_w, unit_cost=f1_p) for _ in range(2)]
-                                + [MaterialSlot(f2_pe.dict_key, wear=f2_w, unit_cost=f2_p)]
-                            )
-                        combos.append(
-                            (
-                                f"跨3池 · {_short_collection_label(cname)}+{_short_collection_label(f1_name)}+{_short_collection_label(f2_name)}",
-                                slots3,
-                                [cname, f1_name, f2_name],
-                            )
-                        )
-
-                for tag, slots, colls_used in combos:
-                    est_cost = sum((s.unit_cost or Decimal("0")) for s in slots)
-                    if budget_max is not None and est_cost > budget_max:
-                        continue
-                    ev = evaluate_tradeup_contract(slots, ctx.dd)
-                    if not ev.valid:
-                        continue
-                    evaluated_count += 1
-                    val = valuate_contract(ev, ctx.dd, qmap, Platform.BUFF, Decimal("0.025"), reference_time=now_iso)
-                    if not val.complete_pricing or val.expected_net_profit is None:
-                        continue
-                    if min_roi_pct is not None and val.roi is not None and (val.roi * Decimal("100")) < min_roi_pct:
-                        continue
-                    rvid = _fmt_ts_code(now_iso, uuid.uuid4().hex[:4])
-                    with ctx._lock:
-                        ctx.cached_candidates[rvid] = val
-                    row = _serialize_candidate_row(val, rvid, [])
-                    # 有效求购与流动性卫生标注（蒸馏自 CS2OP「只算有效求购 / 防虚假 EV」）
-                    min_bid_cnt: Optional[int] = None
-                    for o in ev.outcomes:
-                        osku = o.sku
-                        if osku is None:
-                            continue
-                        qb = qmap.get((osku.sku_id, Platform.BUFF))
-                        qu = qmap.get((osku.sku_id, Platform.UU))
-                        bc = max(
-                            int(qb.buy_order_count or 0) if qb else 0,
-                            int(qu.buy_order_count or 0) if qu else 0,
-                        )
-                        if min_bid_cnt is None or bc < min_bid_cnt:
-                            min_bid_cnt = bc
-                    if min_bid_cnt is not None and min_bid_cnt < 3:
-                        row["liq_flag"] = "低求购"
-                    elif min_bid_cnt is not None and min_bid_cnt >= 20:
-                        row["liq_flag"] = "高流动"
-                    else:
-                        row["liq_flag"] = "正常"
-                    row["recipe_tag"] = tag
-                    row["layer_title"] = f"{rar.value} → {nxt_rar.value}"
-                    row["from_rarity"] = rar.value
-                    row["to_rarity"] = nxt_rar.value
-                    row["collections_used"] = colls_used
-                    row["input_dict_keys"] = list(dict.fromkeys(s.dict_key for s in slots))
-                    row["output_dict_keys"] = [o.spec.dict_key for o in ev.outcomes]
-                    row["expected_profit"] = f"{val.expected_net_profit:+.2f}"
-                    results_rows.append(row)
-
-        results_rows.sort(
-            key=lambda r: Decimal(str(r["expected_profit"])) if r.get("expected_profit") is not None else Decimal("-999999"),
-            reverse=True,
+        eff_max_c = 2 if (include_cross_collection and int(max_collections) >= 2) else 1
+        eff_max_l = max(1, min(5, int(max_layers)))
+        eff_budget = (
+            budget_max
+            if (budget_max is not None and budget_max > Decimal("0"))
+            else Decimal("2000")
         )
-        top_rows = results_rows[:top_k]
+        d_ctx = DecisionContext(
+            budget_cny=eff_budget,
+            buff_only=buff_only,
+            fee_mode=fee_mode,
+            risk_mode="balanced",
+            max_layers=eff_max_l,
+            max_collections=eff_max_c,
+        )
+        lad_res = recommend_budget_ladders(
+            dictionary=ctx.dd,
+            qmap=qmap,
+            budget_cny=eff_budget,
+            max_results=max(top_k * 2, 40),
+            available_inventory=avail_inv,
+            include_cross_pool=(eff_max_c >= 2),
+            max_layers=eff_max_l,
+            max_collections=eff_max_c,
+            target_query=target_query,
+            sort_by=sort_by,
+            ctx=d_ctx,
+        )
+        if not lad_res.get("ok"):
+            return {
+                "ok": True,
+                "direction": direction,
+                "label": str(lad_res.get("error") or "未找到满足条件的配方"),
+                "anchor_collections": [],
+                "total_found": 0,
+                "positive_count": 0,
+                "candidates": [],
+            }
+
+        chains_raw = list(lad_res.get("chains") or [])
+        if target_exterior:
+            chains_raw = [
+                ch
+                for ch in chains_raw
+                if any(
+                    o.get("exterior") == target_exterior
+                    for o in ((ch.get("stages") or [{}])[-1].get("outcomes") or [])
+                )
+            ]
+        if min_roi_pct is not None:
+            chains_raw = [
+                ch
+                for ch in chains_raw
+                if Decimal(str(ch.get("roi_pct") or "0").rstrip("%")) >= min_roi_pct
+            ]
+
+        top_rows = [_chain_to_scanner_row(ch) for ch in chains_raw[:top_k]]
         if top_rows:
             anchor_collections = list(dict.fromkeys(top_rows[0].get("collections_used") or []))
-        pos_cnt = sum(1 for r in results_rows if Decimal(str(r["expected_profit"])) > 0)
+        pos_cnt = int(lad_res.get("positive_count") or 0)
+        ml_cnt = int(lad_res.get("multi_layer_count") or 0)
+        xp_cnt = int(lad_res.get("cross_pool_count") or 0)
+        matched_cnt = int(lad_res.get("matched_count") or len(top_rows))
+        pool_lbl = f"≤{eff_max_c}池" if eff_max_c >= 2 else "纯系"
+        plat_lbl = " · 仅BUFF" if buff_only else ""
+        kw_lbl = f" · 词:{target_query.strip()}" if target_query.strip() else ""
         return {
             "ok": True,
             "direction": direction,
-            "label": f"全库机会榜 (≤{max_c}池{' · 词:' + target_query.strip() if target_query.strip() else ''}) · 评估 {evaluated_count} 组，正EV {pos_cnt} 组",
+            "label": (
+                f"预算 ≤¥{eff_budget:.0f} · ≤{eff_max_l}层 · {pool_lbl}{plat_lbl}{kw_lbl} · "
+                f"合格 {matched_cnt} 组（多层 {ml_cnt} / 跨2池 {xp_cnt} / 正EV {pos_cnt}）"
+            ),
             "anchor_collections": anchor_collections,
-            "total_found": len(results_rows),
+            "total_found": matched_cnt,
             "positive_count": pos_cnt,
+            "multi_layer_count": ml_cnt,
+            "cross_pool_count": xp_cnt,
             "candidates": top_rows,
         }
 
     if direction == "batch_forward":
-        cheapest_fillers: dict[tuple[Rarity, Category], list[tuple[Decimal, Platform, Any, Exterior]]] = {}
-        by_rc_coll: dict[tuple[Rarity, Category], dict[str, tuple[Decimal, Platform, Any, Exterior]]] = {}
-        for pe in ctx.dd.painted_by_key.values():
-            if not pe.collection or pe.rarity == Rarity.EXTRAORDINARY or pe.collection in ("限定物品", "猎杀者（违禁绝版）"):
-                continue
-            specs, _ = ctx.dd.get_next_tier_outcomes(pe.collection, pe.rarity, pe.category)
-            if not specs:
-                continue
-            best = _best_buy_for_pe(pe, ext_enum)
-            if best is None:
-                continue
-            m = by_rc_coll.setdefault((pe.rarity, pe.category), {})
-            prev = m.get(pe.collection)
-            if prev is None or best[0] < prev[0]:
-                m[pe.collection] = (best[0], best[1], pe, best[3])
-        for k_rc, m in by_rc_coll.items():
-            cheapest_fillers[k_rc] = sorted(m.values(), key=lambda x: x[0])[:3]
-
-        asset_diagnostics: list[dict[str, Any]] = []
-        grouped_assets: dict[tuple[Rarity, Category], list[Any]] = {}
-        for er in eligible_assets.values():
-            a = er.asset
-            pe = er.paint_entry
-            if pe is None or not pe.collection or pe.rarity == Rarity.EXTRAORDINARY:
-                continue
-            grouped_assets.setdefault((pe.rarity, pe.category), []).append(er)
-
-            sku = ctx.dd.lookup_sku_by_full_name(a.full_name)
-            direct_sell, sell_plat = _best_sell_net_for_sku(sku.sku_id) if sku else (None, None)
-            a_wear = Decimal(str(a.paint_wear)) if a.paint_wear is not None else Decimal("0.20")
-            a_cost = a.acquired_cost if a.acquired_cost is not None else (direct_sell or Decimal("0"))
-            need_n = 5 if pe.rarity == Rarity.COVERT else 10
-            fillers = cheapest_fillers.get((pe.rarity, pe.category), [])
-
-            best_ev_profit: Optional[Decimal] = None
-            best_sub_val: Optional[Decimal] = None
-            best_tag = "无可用配方"
-            best_rvid = ""
-            best_colls: list[str] = [pe.collection]
-
-            for f_price, _f_plat, f_pe, f_ext in fillers[:2]:
-                f_wear = _pick_representative_wear(f_pe.canonical_min_float, f_pe.canonical_max_float, f_ext)
-                slots = [MaterialSlot(pe.dict_key, wear=a_wear, unit_cost=a_cost, is_owned=True)] + [
-                    MaterialSlot(f_pe.dict_key, wear=f_wear, unit_cost=f_price) for _ in range(need_n - 1)
-                ]
-                ev = evaluate_tradeup_contract(slots, ctx.dd)
-                if not ev.valid:
-                    continue
-                val = valuate_contract(ev, ctx.dd, qmap, Platform.BUFF, Decimal("0.025"), reference_time=now_iso)
-                if val.expected_net_profit is None or val.expected_net_payout is None:
-                    continue
-                filler_cost = f_price * Decimal(need_n - 1)
-                sub_val = (val.expected_net_payout - filler_cost).quantize(Decimal("0.01"))
-                if best_ev_profit is None or val.expected_net_profit > best_ev_profit:
-                    best_ev_profit = val.expected_net_profit
-                    best_sub_val = sub_val
-                    is_same = f_pe.collection == pe.collection
-                    best_tag = f"纯系 {pe.collection}" if is_same else f"跨池 1+{need_n - 1} ({_short_collection_label(f_pe.collection)})"
-                    best_colls = list(dict.fromkeys([pe.collection, f_pe.collection]))
-                    best_rvid = _fmt_ts_code(now_iso, uuid.uuid4().hex[:4])
-                    with ctx._lock:
-                        ctx.cached_candidates[best_rvid] = val
-                    if val.complete_pricing:
-                        idx_r = RARITY_ORDER.index(pe.rarity)
-                        nxt_l = RARITY_ORDER[idx_r + 1].value if idx_r + 1 < len(RARITY_ORDER) else "—"
-                        row = _serialize_candidate_row(val, best_rvid, [a.asset_id])
-                        row["recipe_tag"] = f"单件消耗 · {a.full_name[:12]} · {best_tag}"
-                        row["layer_title"] = f"{pe.rarity.value} → {nxt_l}"
-                        row["from_rarity"] = pe.rarity.value
-                        row["to_rarity"] = nxt_l
-                        row["collections_used"] = best_colls
-                        row["input_dict_keys"] = list(dict.fromkeys(s.dict_key for s in slots))
-                        row["output_dict_keys"] = [o.spec.dict_key for o in ev.outcomes]
-                        row["expected_profit"] = f"{val.expected_net_profit:+.2f}"
-                        results_rows.append(row)
-
-            delta = (best_sub_val - direct_sell) if (best_sub_val is not None and direct_sell is not None) else None
-            rec_action = "CRAFT" if (delta is not None and delta > Decimal("0")) else ("SELL" if direct_sell is not None else "HOLD")
-            asset_diagnostics.append(
-                {
-                    "asset_id": a.asset_id,
-                    "name": a.full_name,
-                    "rarity": pe.rarity.value,
-                    "collection": pe.collection,
-                    "wear": _fmt_full_wear(a_wear),
-                    "acquired_cost": f"{a.acquired_cost:.2f}" if a.acquired_cost is not None else None,
-                    "direct_sell_net": f"{direct_sell:.2f}" if direct_sell is not None else None,
-                    "sell_platform": sell_plat,
-                    "craft_sub_value": f"{best_sub_val:.2f}" if best_sub_val is not None else None,
-                    "craft_ev_profit": f"{best_ev_profit:+.2f}" if best_ev_profit is not None else None,
-                    "value_delta": f"{delta:+.2f}" if delta is not None else None,
-                    "action": rec_action,
-                    "action_zh": "优先入炉" if rec_action == "CRAFT" else ("建议直卖" if rec_action == "SELL" else "待核价"),
-                    "best_tag": best_tag,
-                    "recipe_version_id": best_rvid,
-                    "collections_used": best_colls,
-                }
-            )
-
-        combo_rows: list[dict[str, Any]] = []
-        for (rar, cat), ers in grouped_assets.items():
-            if len(ers) < 2:
-                continue
-            need_n = 5 if rar == Rarity.COVERT else 10
-            ers_sorted = sorted(
-                ers,
-                key=lambda x: (x.asset.acquired_cost if x.asset.acquired_cost is not None else Decimal("999999")),
-            )
-            take = ers_sorted[:need_n]
-            slots_c: list[MaterialSlot] = []
-            owned_ids: list[str] = []
-            colls_c: list[str] = []
-            for er in take:
-                pe = er.paint_entry
-                w = Decimal(str(er.asset.paint_wear)) if er.asset.paint_wear is not None else Decimal("0.20")
-                c_val = er.asset.acquired_cost if er.asset.acquired_cost is not None else Decimal("0")
-                slots_c.append(MaterialSlot(pe.dict_key, wear=w, unit_cost=c_val, is_owned=True))
-                owned_ids.append(er.asset.asset_id)
-                if pe.collection not in colls_c:
-                    colls_c.append(pe.collection)
-            rem = need_n - len(slots_c)
-            if rem > 0:
-                fillers = cheapest_fillers.get((rar, cat), [])
-                if not fillers:
-                    continue
-                f_price, _f_plat, f_pe, f_ext = fillers[0]
-                f_wear = _pick_representative_wear(f_pe.canonical_min_float, f_pe.canonical_max_float, f_ext)
-                for _ in range(rem):
-                    slots_c.append(MaterialSlot(f_pe.dict_key, wear=f_wear, unit_cost=f_price))
-                if f_pe.collection not in colls_c:
-                    colls_c.append(f_pe.collection)
-
-            ev = evaluate_tradeup_contract(slots_c, ctx.dd)
-            if not ev.valid:
-                continue
-            val = valuate_contract(ev, ctx.dd, qmap, Platform.BUFF, Decimal("0.025"), reference_time=now_iso)
-            rvid = _fmt_ts_code(now_iso, uuid.uuid4().hex[:4])
-            with ctx._lock:
-                ctx.cached_candidates[rvid] = val
-            idx_r = RARITY_ORDER.index(rar)
-            nxt_l = RARITY_ORDER[idx_r + 1].value if idx_r + 1 < len(RARITY_ORDER) else "—"
-            row = _serialize_candidate_row(val, rvid, owned_ids)
-            row["recipe_tag"] = f"★打包消耗 {len(take)} 件库存 + 补{rem}件"
-            row["layer_title"] = f"{rar.value} → {nxt_l}"
-            row["from_rarity"] = rar.value
-            row["to_rarity"] = nxt_l
-            row["collections_used"] = colls_c[:3]
-            row["input_dict_keys"] = list(dict.fromkeys(s.dict_key for s in slots_c))
-            row["output_dict_keys"] = [o.spec.dict_key for o in ev.outcomes]
-            row["expected_profit"] = f"{val.expected_net_profit:+.2f}" if val.expected_net_profit is not None else None
-            combo_rows.append(row)
-
-        asset_diagnostics.sort(
-            key=lambda x: (
-                1 if x["action"] == "CRAFT" else 0,
-                Decimal(str(x["value_delta"])) if x.get("value_delta") is not None else Decimal("-999999"),
-            ),
-            reverse=True,
+        eff_max_c = 2 if (include_cross_collection and int(max_collections) >= 2) else 1
+        eff_budget_f = (
+            budget_max
+            if (budget_max is not None and budget_max > Decimal("0"))
+            else Decimal("5000")
         )
-        results_rows.sort(
-            key=lambda r: Decimal(str(r["expected_profit"])) if r.get("expected_profit") is not None else Decimal("-999999"),
-            reverse=True,
+        d_ctx_f = DecisionContext(
+            budget_cny=eff_budget_f,
+            buff_only=buff_only,
+            fee_mode=fee_mode,
+            risk_mode="balanced",
+            max_layers=1,
+            max_collections=eff_max_c,
         )
-        merged_cands = combo_rows + results_rows[: max(1, top_k - len(combo_rows))]
-        craft_cnt = sum(1 for x in asset_diagnostics if x["action"] == "CRAFT")
-        sell_cnt = sum(1 for x in asset_diagnostics if x["action"] == "SELL")
-        if merged_cands:
-            anchor_collections = list(dict.fromkeys((merged_cands[0].get("collections_used") or [])[:3]))
+        hold_map = load_hold_signals_map(repo, qmap)
+        diag_res = diagnose_inventory_for_workbench(
+            dictionary=ctx.dd,
+            qmap=qmap,
+            available_inventory=avail_inv,
+            ctx=d_ctx_f,
+            hold_signals_by_sku=hold_map,
+        )
+        diags = list(diag_res.get("diagnostics") or [])
+        cand_rows = [_chain_to_scanner_row(ch) for ch in (diag_res.get("chains") or [])[:top_k]]
+        rvid_by_aid = {
+            str(ch["owned_asset_ids"][0]): row["recipe_version_id"]
+            for ch, row in zip((diag_res.get("chains") or [])[:top_k], cand_rows)
+            if ch.get("owned_asset_ids")
+        }
+        for d_item in diags:
+            d_item["recipe_version_id"] = rvid_by_aid.get(str(d_item.get("asset_id")), "")
+
+        craft_cnt = int(diag_res.get("craft_count") or 0)
+        hold_cnt = int(diag_res.get("hold_count") or 0)
+        sell_cnt = int(diag_res.get("sell_count") or 0)
+        if cand_rows:
+            anchor_collections = list(dict.fromkeys(cand_rows[0].get("collections_used") or []))
         return {
             "ok": True,
             "direction": direction,
-            "label": f"全库存诊断 {len(asset_diagnostics)} 件：建议入炉 {craft_cnt} · 建议直卖 {sell_cnt} · 打包 {len(combo_rows)} 组",
+            "label": f"全库存诊断 {len(diags)} 件：优先入炉 {craft_cnt} · 持有潜伏 {hold_cnt} · 建议直卖 {sell_cnt}",
             "anchor_collections": anchor_collections,
-            "total_found": len(merged_cands),
-            "total_assets": len(asset_diagnostics),
+            "total_found": len(cand_rows),
+            "total_assets": len(diags),
             "craft_recommended_count": craft_cnt,
+            "hold_recommended_count": hold_cnt,
             "sell_recommended_count": sell_cnt,
-            "combo_count": len(combo_rows),
-            "asset_diagnostics": asset_diagnostics,
-            "candidates": merged_cands,
+            "combo_count": 0,
+            "asset_diagnostics": diags,
+            "candidates": cand_rows,
         }
 
     if direction == "backward":
@@ -2497,18 +2399,30 @@ class ForgeWebContext:
                 repo = self.open_repo()
                 try:
                     fetch_and_store_market_sentiment(repo)
-                    p = self._rolling_page
+                    saved_p = int(repo.get_sync_state("csqaq_rolling_page", str(self._rolling_page)) or 1)
+                    p = max(1, min(35, saved_p))
                     res = sync_bulk_quotes_via_rank_list(
                         self.dd, repo, start_page=p, max_pages=p, page_size=500
                     )
                     if res.get("skus_updated", 0) > 0:
                         self.has_live_quotes = True
                         self.invalidate_quotes_cache()
-                        self._rolling_page = (p % 35) + 1
+                        next_p = (p % 35) + 1
+                        self._rolling_page = next_p
+                        repo.set_sync_state("csqaq_rolling_page", str(next_p))
+                        repo.set_sync_state("last_sync_error", "")
                     else:
-                        self._rolling_page = 1
-                except Exception:
-                    pass
+                        err_msg = str(res.get("error") or "本页返回 0 条")
+                        repo.set_sync_state("last_sync_error", f"P{p}: {err_msg[:180]}")
+                        # 返回为空说明到尾页，安全回卷到第 1 页；报错则停在原页等待下轮重试
+                        if not res.get("error"):
+                            self._rolling_page = 1
+                            repo.set_sync_state("csqaq_rolling_page", "1")
+                except Exception as exc:
+                    try:
+                        repo.set_sync_state("last_sync_error", str(exc)[:180])
+                    except Exception:
+                        pass
                 finally:
                     repo.close()
 
@@ -2556,8 +2470,13 @@ def _make_handler(ctx: ForgeWebContext):
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(raw)))
             self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            self.wfile.write(raw)
+            try:
+                self.end_headers()
+                self.wfile.write(raw)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                # 浏览器关闭标签页或取消慢请求时，Windows 会抛 WinError 10053/10054；
+                # 客户端已断开无需再走 500 响应，避免递归写入制造噪声堆栈。
+                return
 
         def _read_json_body(self) -> Any:
             length = int(self.headers.get("Content-Length") or "0")
@@ -3160,7 +3079,9 @@ def _make_handler(ctx: ForgeWebContext):
                     wid = (qs.get("whale_id", [""])[0]).strip() or None
                     repo = ctx.open_repo()
                     try:
-                        self._send_json(repo.list_whale_inventory(whale_id=wid))
+                        data_w = repo.list_whale_inventory(whale_id=wid)
+                        data_w["monitor_tasks"] = repo.list_whale_monitor_tasks(30)
+                        self._send_json(data_w)
                     finally:
                         repo.close()
                     return
@@ -3243,11 +3164,19 @@ def _make_handler(ctx: ForgeWebContext):
                                 non_cnt += 1
                         sent = repo.get_latest_market_sentiment()
                         plat_counts = repo.get_platform_quote_table_counts()
+                        try:
+                            freshness = repo.get_quote_freshness_summary(stale_hours=24)
+                            quotes_newest_at = freshness.get("newest_quoted_at")
+                        except Exception:
+                            freshness = None
+                            quotes_newest_at = None
                         orders_n = int(counts.get("orders") or 0)
                         self._send_json({
                             "ok": True,
                             "counts": counts,
                             "platform_counts": plat_counts,
+                            "quotes_newest_at": quotes_newest_at,
+                            "freshness": freshness,
                             "inventory": {
                                 "total": len(inv),
                                 "eligible": trad_cnt,
@@ -3644,10 +3573,52 @@ def _make_handler(ctx: ForgeWebContext):
                             anchor_wear=Decimal(wear_raw) if wear_raw else None,
                             include_cross_collection=bool(payload.get("include_cross_collection", True)),
                             max_collections=int(payload.get("max_collections") or 2),
+                            max_layers=int(payload.get("max_layers") or 4),
+                            buff_only=bool(payload.get("buff_only", False)),
+                            fee_mode=str(payload.get("fee_mode") or "real"),
+                            sort_by=str(payload.get("sort_by") or "score"),
                             budget_max=Decimal(b_raw) if b_raw else None,
                             min_roi_pct=Decimal(r_raw) if r_raw else None,
                             top_k=int(payload.get("top_k") or 25),
                         )
+                        self._send_json(res, status=200 if res.get("ok") else 400)
+                    finally:
+                        repo.close()
+                    return
+
+                if path == "/api/inventory/whale/sync-csqaq":
+                    from cs2_tradeup.adapters.csqaq_monitor import sync_csqaq_whale_monitors
+
+                    repo = ctx.open_repo()
+                    try:
+                        max_t = max(0, min(10, int(payload.get("max_tasks") or 3)))
+                        res = sync_csqaq_whale_monitors(ctx.dd, repo, max_tasks_detail=max_t)
+                        self._send_json(res, status=200 if res.get("ok") else 400)
+                    finally:
+                        repo.close()
+                    return
+
+                if path == "/api/quotes/refresh-firepulse":
+                    from cs2_tradeup.adapters.firepulse import refresh_skus_via_firepulse
+
+                    repo = ctx.open_repo()
+                    try:
+                        sku_ids = payload.get("sku_ids") if isinstance(payload.get("sku_ids"), list) else []
+                        if not sku_ids:
+                            # 默认优先复核个人库存与最近过期热品
+                            rows = repo.conn.execute(
+                                """
+                                SELECT DISTINCT sku_id FROM price_quotes_buff
+                                ORDER BY quoted_at ASC LIMIT 12
+                                """
+                            ).fetchall()
+                            sku_ids = [r[0] for r in rows]
+                        max_n = max(1, min(25, int(payload.get("max_items") or 12)))
+                        res = refresh_skus_via_firepulse(ctx.dd, repo, sku_ids, max_items=max_n)
+                        if res.get("skus_refreshed", 0) > 0:
+                            ctx.has_live_quotes = True
+                            ctx.invalidate_quotes_cache()
+                            repo.set_sync_state("last_fp_sync_at", datetime.now(timezone.utc).isoformat())
                         self._send_json(res, status=200 if res.get("ok") else 400)
                     finally:
                         repo.close()
@@ -4011,6 +3982,16 @@ def _make_handler(ctx: ForgeWebContext):
                             ctx.cached_candidates[rvid] = val
 
                         total_cost = val.total_cost or Decimal("0")
+                        eval_budget: Optional[Decimal] = None
+                        b_raw = payload.get("budget_cny")
+                        if b_raw not in (None, ""):
+                            try:
+                                b_dec = Decimal(str(b_raw))
+                                if b_dec > 0:
+                                    eval_budget = b_dec
+                            except Exception:
+                                eval_budget = None
+                        eval_buff_only = bool(payload.get("buff_only"))
                         outcomes_out = []
                         edges_out = []
                         for vo in val.valued_outcomes:
@@ -4046,6 +4027,8 @@ def _make_handler(ctx: ForgeWebContext):
                                 total_cost=total_cost,
                                 dictionary=ctx.dd,
                                 qmap=qmap,
+                                budget_cny=eval_budget,
+                                buff_only=eval_buff_only,
                             )
                             outcomes_out.append({
                                 "dict_key": o.spec.dict_key,
@@ -4140,6 +4123,11 @@ def _make_handler(ctx: ForgeWebContext):
                             risk_mode=risk_m,
                             max_results=int(payload.get("max_results") or 5),
                             buff_only=bool(payload.get("buff_only", False)),
+                            fee_mode=str(payload.get("fee_mode") or "real"),
+                            include_cross_pool=bool(payload.get("include_cross_pool", True)),
+                            include_wear_snipe=bool(payload.get("include_wear_snipe", True)),
+                            max_layers=int(payload.get("max_layers") or 4),
+                            max_collections=int(payload.get("max_collections") or 2),
                             available_inventory=avail_inv,
                         )
                         self._send_json(res, status=200 if res.get("ok") else 400)

@@ -12,4 +12,8 @@ __pycache__/
 *.egg-info/
 .pytest_cache/
 *Zone.Identifier
-沙漠之鹰 _ 机械工业 (崭新出厂)_csgo饰品交易-C5GAME饰品交易平台_files/
+*:Zone.Identifier
+*_files/
+*.htm
+*.html
+!src/cs2_tradeup/web/static/index.html
